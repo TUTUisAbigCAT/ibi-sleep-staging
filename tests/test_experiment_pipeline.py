@@ -208,3 +208,30 @@ def test_run_folds_select_kappa(experiment, monkeypatch):
     assert result["settings"]["selection"] == "kappa"
     default = json.loads((out / "mambasleepnet_cw-sqrt" / "real" / "seed0" / "results.json").read_text())
     assert default["settings"]["selection"] == "kappa-and-loss"              # the two rules never mix
+
+
+def test_run_folds_trains_on_augmented_copies(experiment):
+    import make_replacement_sets
+    import run_folds
+
+    folder, _ = experiment
+    real = folder / "real"
+    with contextlib.redirect_stdout(io.StringIO()):
+        make_replacement_sets.main(["--folds", str(folder / "folds.json"), "--real", str(real),
+                                    "--generated", str(folder / "gen"), "--output-dir", str(folder / "sets_aug"),
+                                    "--arms", "aug:gen:Deep,REM"])
+    folds = json.loads((folder / "folds.json").read_text())["folds"]
+    arm = folder / "sets_aug" / "aug_gen_Deep-REM"
+    for f in folds:
+        ids = run_folds.training_ids(arm / f"fold{f['fold']}", f)
+        assert ids == f["train"] + [f"{s}__copy" for s in f["train"]]
+        assert run_folds.training_ids(folder / "sets" / "real" / f"fold{f['fold']}", f) == f["train"]
+    out = folder / "results_aug"
+    common = ["--model", "mambasleepnet", "--folds", str(folder / "folds.json"), "--sets", str(folder / "sets_aug"),
+              "--output-dir", str(out), "--num-workers", "0", "--device", "cpu", "--batch-size", "2",
+              "--model-params", json.dumps(TINY["mambasleepnet"]), "--seeds", "0", "--epochs", "1",
+              "--patience", "1", "--quiet", "--select", "kappa"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        run_folds.main(common)
+    result = json.loads((out / "mambasleepnet_sel-kappa" / "aug_gen_Deep-REM" / "seed0" / "results.json").read_text())
+    assert [p["training_nights"] for p in result["per_fold"]] == [2 * len(f["train"]) for f in folds]

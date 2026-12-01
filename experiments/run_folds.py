@@ -14,7 +14,8 @@ a checkpoint only when validation kappa rises and validation loss falls at the s
 goes below its first epochs can end on an untrained model that predicts one class; kappa uses validation kappa only.
 
 SETS is the output of experiments/make_replacement_sets.py: SETS/<arm>/fold<k>/<SID>.npz, where the training
-participants carry the arm's replaced windows and validation and test participants are real. For every arm
+participants carry the arm's replaced windows and validation and test participants are real. An augmentation arm
+(aug_...) also holds <SID>__copy.npz for every training participant: both nights go into training. For every arm
 and seed, the five folds go through this repository's engine.train_cross_validate (its optimizer, early
 stopping on validation kappa and loss, checkpoints) with our folds instead of a random KFold. Labels are those
 of data_setup.SSDataset: W, Light, Deep, REM. Then every fold's best checkpoint predicts each test
@@ -135,6 +136,12 @@ def set_seed(seed):
     torch.backends.cudnn.benchmark = False
 
 
+def training_ids(folder, fold):
+    """The fold's training nights in an arm folder: every training participant, plus <SID>__copy if there."""
+    copies = [f"{s}__copy" for s in fold["train"] if (Path(folder) / f"{s}__copy.npz").is_file()]
+    return list(fold["train"]) + copies
+
+
 def loader(data_setup, folder, sids, batch_size, shuffle, workers):
     from torch.utils.data import DataLoader
 
@@ -172,7 +179,7 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
     batch = args.batch_size or model_params.get("BATCH_SIZE", 16)
     set_seed(seed)
     folders = [args.sets / arm / f"fold{f['fold']}" for f in folds]
-    loaders = [(loader(data_setup, d, f["train"], batch, True, args.num_workers),
+    loaders = [(loader(data_setup, d, training_ids(d, f), batch, True, args.num_workers),
                 loader(data_setup, d, f["val"], batch, False, args.num_workers),
                 loader(data_setup, d, f["test"], batch, False, args.num_workers)) for d, f in zip(folders, folds)]
     lr = model_params.get("LEARNING_RATE", 1e-3)
@@ -210,6 +217,7 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
             fold_true.extend(true)
             fold_pred.extend(pred)
         per_fold.append(dict(fold=fold["fold"], checkpoint_found=os.path.exists(path),
+                             training_nights=len(training_ids(folder, fold)),
                              **scores(fold_true, fold_pred, len(names))))
         pooled_true.extend(fold_true)
         pooled_pred.extend(fold_pred)
@@ -296,8 +304,9 @@ def main(argv=None):
         for f in folds:
             folder = args.sets / arms[0] / f"fold{f['fold']}"
             for part in ("train", "val", "test"):
-                x, y, lengths, _ = next(iter(loader(data_setup, folder, f[part], batch, False, 0)))
-                print(f"{arms[0]} fold {f['fold']} {part}: {len(f[part])} nights, batch x {tuple(x.shape)}, "
+                ids = training_ids(folder, f) if part == "train" else f[part]
+                x, y, lengths, _ = next(iter(loader(data_setup, folder, ids, batch, False, 0)))
+                print(f"{arms[0]} fold {f['fold']} {part}: {len(ids)} nights, batch x {tuple(x.shape)}, "
                       f"labels {sorted(set(y[y >= 0].tolist()))}")
         print(f"classes: {names}; arms: {arms}")
         return dict(status="checked", classes=names, arms=arms)

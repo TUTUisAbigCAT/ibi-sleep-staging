@@ -88,6 +88,38 @@ class ReplacementSetsTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_script("gen:REM")                                           # never overwritten
 
+    def test_augmentation_arms(self):
+        names = self.run_script("aug:gen:Deep", "aug:gen:N1,N2", "aug:gen:random0.1", "aug:gen:all", out="aug")
+        self.assertEqual(names, ["aug_gen_Deep", "aug_gen_N1-N2", "aug_gen_random10", "aug_gen_all"])
+        out = self.folder / "aug"
+        reals = {s: np.load(self.real / f"{s}.npz")["data"].reshape(-1, EPOCH) for s in self.sids}
+        for sid in self.sids[:6]:                                                # training: real night + a copy
+            self.assertTrue((out / "aug_gen_Deep" / "fold0" / f"{sid}.npz").is_symlink())
+            np.testing.assert_array_equal(np.load(out / "aug_gen_Deep" / "fold0" / f"{sid}.npz")["data"].reshape(-1, EPOCH),
+                                          reals[sid])
+            copy = np.load(out / "aug_gen_Deep" / "fold0" / f"{sid}__copy.npz")
+            deep = self.stages[sid] == 3
+            data = copy["data"].reshape(-1, EPOCH)
+            self.assertTrue((data[deep] > 5).all())
+            np.testing.assert_array_equal(data[~deep], reals[sid][~deep])
+            np.testing.assert_array_equal(copy["stages"], np.repeat(self.stages[sid], EPOCH))
+            light = np.load(out / "aug_gen_N1-N2" / "fold0" / f"{sid}__copy.npz")["replaced"].reshape(-1, EPOCH)[:, 0]
+            np.testing.assert_array_equal(light, np.isin(self.stages[sid], [1, 2]).astype(np.uint8))
+            self.assertEqual(int(np.load(out / "aug_gen_random10" / "fold0" / f"{sid}__copy.npz")["replaced"]
+                                 .reshape(-1, EPOCH)[:, 0].sum()), 4)                     # 10 % of 40
+            whole = np.load(out / "aug_gen_all" / "fold0" / f"{sid}__copy.npz")
+            np.testing.assert_array_equal(whole["data"], np.load(self.folder / "gen_fold0" / f"{sid}.npz")["data"])
+        for sid in self.sids[6:]:                                                # validation and test: real only
+            self.assertTrue((out / "aug_gen_Deep" / "fold0" / f"{sid}.npz").is_symlink())
+            self.assertFalse((out / "aug_gen_Deep" / "fold0" / f"{sid}__copy.npz").exists())
+        manifest = json.loads((out / "aug_gen_all" / "fold0" / "manifest.json").read_text())
+        self.assertTrue(manifest["augment"])
+        self.assertEqual(len(manifest["copies"]), 6)
+        self.assertAlmostEqual(manifest["replaced_share_of_training_epochs"], 1.0)
+        for bad in ("aug:shuffled:REM", "shuffled:all", "aug:aug:gen:REM"):
+            with self.assertRaises(ValueError):
+                self.run_script(bad, out="bad_" + bad.replace(":", "_"))
+
     def test_mismatched_nights_are_refused(self):
         rng = np.random.default_rng(1)
         np.savez_compressed(self.folder / "gen_fold0" / "S001.npz", **night(np.zeros(40, int), 10.0, rng))
