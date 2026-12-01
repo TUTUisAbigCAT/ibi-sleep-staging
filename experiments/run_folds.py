@@ -1,7 +1,7 @@
 r"""Train and test a sleep-staging model on our fixed participant folds: DREAMT only, from scratch, per arm and seed.
 
   python experiments/run_folds.py --model mambasleepnet --folds FOLDS/folds.json --sets SETS --output-dir RESULTS \
-      [--arms real gen_Deep ...] [--seeds 0 1 2] [--epochs N] [--patience N] [--class-weights sqrt]
+      [--arms real gen_Deep ...] [--seeds 0 1 2] [--epochs N] [--patience N] [--class-weights sqrt] [--select kappa]
 
 --model is one of watchsleepnet, insightsleepnet, sleepconvnet, sleepppgnet, mambasleepnet; its settings come
 from modeling/config.py (<Model>Config). MambaSleepNet is the CNN + bidirectional Mamba with only a classifier
@@ -9,6 +9,9 @@ from modeling/config.py (<Model>Config). MambaSleepNet is the CNN + bidirectiona
 --class-weights sqrt|inverse weights that cross-entropy per class, from each fold's training labels: weight of
 class k proportional to f_k^-1/2 (sqrt) or f_k^-1 (inverse), f_k its share of the fold's training epochs,
 scaled so that the mean weight over the training epochs is 1 (the validation loss uses the same weights).
+--select picks each fold's checkpoint and drives early stopping: kappa-and-loss (default, the engine's rule) keeps
+a checkpoint only when validation kappa rises and validation loss falls at the same epoch, so a fold whose loss never
+goes below its first epochs can end on an untrained model that predicts one class; kappa uses validation kappa only.
 
 SETS is the output of experiments/make_replacement_sets.py: SETS/<arm>/fold<k>/<SID>.npz, where the training
 participants carry the arm's replaced windows and validation and test participants are real. For every arm
@@ -21,8 +24,8 @@ participant, and we score:
 Output: RESULTS/<run>/<arm>/seed<s>/ (checkpoints, results.json, per_fold.csv, per_participant.csv) and,
 over all finished runs, RESULTS/<run>/summary.csv and summary.json: mean and SD over seeds of the pooled
 metrics and the difference to the "real" arm per seed (same seeds, same folds, same weighting). <run> is the
-model, or <model>_cw-<scheme> with class weights (so weighted and unweighted results never mix). A finished run is
-not repeated. --check loads one batch of every loader of the first arm and runs the model on it (no training).
+model, then _cw-<scheme> with class weights and _sel-kappa with --select kappa (so runs with different settings
+never mix). A finished run is not repeated. --check loads one batch of every loader of the first arm and runs the model on it (no training).
 """
 from __future__ import annotations
 
@@ -59,6 +62,8 @@ def parse_args(argv=None):
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--class-weights", choices=["none", "sqrt", "inverse"], default="none",
                         help="per-class cross-entropy weights from each fold's training labels (default none)")
+    parser.add_argument("--select", choices=["kappa-and-loss", "kappa"], default="kappa-and-loss",
+                        help="checkpoint and early-stopping rule per fold (default kappa-and-loss, the engine's)")
     parser.add_argument("--model-params", default=None, help="JSON overriding model constructor fields (tests)")
     parser.add_argument("--device", default=None)
     parser.add_argument("--check", action="store_true")
@@ -87,8 +92,12 @@ def class_names(data_setup):
     return [readable.get(tuple(names.get(k, [])), "+".join(names.get(k, [str(k)]))) for k in range(count)]
 
 
+SELECTION = {"kappa-and-loss": (("val_kappa", "val_loss"), ("max", "min")), "kappa": (("val_kappa",), ("max",))}
+
+
 def run_name(args):
-    return args.model if args.class_weights == "none" else f"{args.model}_cw-{args.class_weights}"
+    name = args.model if args.class_weights == "none" else f"{args.model}_cw-{args.class_weights}"
+    return name if args.select == "kappa-and-loss" else f"{name}_sel-{args.select}"
 
 
 def class_weights(labels, n_classes, scheme):
@@ -182,6 +191,7 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
                                     saved_model_path=None, learning_rate=lr, weight_decay=wd, loss_fn=loss_fn,
                                     num_epochs=args.epochs or model_params.get("NUM_EPOCHS", 100),
                                     patience=args.patience or model_params.get("PATIENCE", 10), device=device,
+                                    monitor_metrics=SELECTION[args.select][0], monitor_modes=SELECTION[args.select][1],
                                     checkpoint_path=checkpoint, freeze_layers=False)
     per_fold, per_participant, pooled_true, pooled_pred = [], [], [], []
     for k, (fold, folder) in enumerate(zip(folds, folders), start=1):
@@ -206,7 +216,7 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
     result = dict(model=args.model, arm=arm, seed=seed, classes=names,
                   pooled=scores(pooled_true, pooled_pred, len(names)),
                   per_fold=per_fold, settings=dict(batch_size=batch, learning_rate=lr, weight_decay=wd,
-                  class_weights=dict(scheme=args.class_weights, folds=weighting),
+                  class_weights=dict(scheme=args.class_weights, folds=weighting), selection=args.select,
                   epochs=args.epochs or model_params.get("NUM_EPOCHS"), patience=args.patience or model_params.get("PATIENCE"),
                   model={k: v for k, v in model_params.items() if isinstance(v, (int, float, str, bool))}))
     with (output / "per_fold.csv").open("w", newline="", encoding="utf-8") as stream:

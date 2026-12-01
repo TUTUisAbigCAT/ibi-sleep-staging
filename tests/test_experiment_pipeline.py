@@ -152,3 +152,59 @@ def test_run_folds_with_class_weights(experiment):
         share = np.array(w["training_epochs"]) / expected
         assert np.isclose(np.sum(share * np.array(w["weights"])), 1.0, atol=1e-3)
     assert (out / "mambasleepnet_cw-sqrt" / "summary.csv").is_file()
+
+
+def test_checkpoint_rules():
+    """kappa-and-loss keeps a checkpoint only when both improve; kappa follows validation kappa alone."""
+    import torch
+    import run_folds
+
+    modules = run_folds.import_modeling()
+    engine = modules[2]
+    history = [(0.0, 1.00), (0.10, 1.05), (0.25, 1.10), (0.20, 1.20), (0.18, 1.30), (0.15, 1.40)]
+    kept = {}
+    for select, (metrics, modes) in run_folds.SELECTION.items():
+        model = torch.nn.Linear(1, 1)
+        path = Path(run_folds.__file__).parent / f"_rule_{select}.pt"
+        stop = engine.EarlyStoppingAndCheckpoint(patience=3, verbose=False, checkpoint_path=str(path),
+                                                 monitor=metrics, monitor_modes=modes, save_every=10 ** 6)
+        try:
+            for epoch, (kappa, loss) in enumerate(history):
+                with torch.no_grad():
+                    model.weight.fill_(epoch)                               # the weight records the epoch
+                stop({"val_kappa": kappa, "val_loss": loss}, model, epoch)
+                if stop.early_stop:
+                    break
+            kept[select] = (int(torch.load(path)["weight"].item()), epoch)
+        finally:
+            path.unlink(missing_ok=True)
+    assert kept["kappa-and-loss"] == (0, 3)        # first epoch kept, stopped after 3 without a joint improvement
+    assert kept["kappa"] == (2, 5)                 # best validation kappa kept
+
+
+def test_run_folds_select_kappa(experiment, monkeypatch):
+    import run_folds
+
+    folder, _ = experiment
+    out = folder / "results_select"
+    seen = []
+    engine = run_folds.import_modeling()[2]
+    original = engine.train_cross_validate
+
+    def spy(**kwargs):
+        seen.append((kwargs["monitor_metrics"], kwargs["monitor_modes"]))
+        return original(**kwargs)
+
+    monkeypatch.setattr(engine, "train_cross_validate", spy)
+    common = ["--model", "mambasleepnet", "--folds", str(folder / "folds.json"), "--sets", str(folder / "sets"),
+              "--output-dir", str(out), "--num-workers", "0", "--device", "cpu", "--batch-size", "2",
+              "--model-params", json.dumps(TINY["mambasleepnet"]), "--seeds", "0", "--epochs", "2",
+              "--patience", "1", "--quiet", "--arms", "real", "--class-weights", "sqrt"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        run_folds.main(common + ["--select", "kappa"])
+        run_folds.main(common)
+    assert seen == [(("val_kappa",), ("max",)), (("val_kappa", "val_loss"), ("max", "min"))]
+    result = json.loads((out / "mambasleepnet_cw-sqrt_sel-kappa" / "real" / "seed0" / "results.json").read_text())
+    assert result["settings"]["selection"] == "kappa"
+    default = json.loads((out / "mambasleepnet_cw-sqrt" / "real" / "seed0" / "results.json").read_text())
+    assert default["settings"]["selection"] == "kappa-and-loss"              # the two rules never mix

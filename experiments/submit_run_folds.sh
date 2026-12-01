@@ -15,6 +15,9 @@
 #   done
 # A finished model/arm/seed is skipped; RESULTS/<model>/summary.csv is rewritten over what is finished.
 # Class-weighted cross-entropy: add --class-weights sqrt (results in RESULTS/<model>_cw-sqrt/, kept apart).
+# Checkpoint by validation kappa alone: add --select kappa (results in RESULTS/<model>_cw-sqrt_sel-kappa/). The
+# default rule keeps a checkpoint only when kappa rises and loss falls together, which can leave a fold on its
+# first-epoch model (one class only).
 # Arguments, not environment variables: Trillium starts jobs with --export=NONE.
 
 set -euo pipefail

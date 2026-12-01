@@ -1549,6 +1549,8 @@ def train_cross_validate(
     device=None,
     checkpoint_path=None,
     freeze_layers=False,
+    monitor_metrics=("val_kappa", "val_loss"),
+    monitor_modes=("max", "min"),
 ):
     """
     Refactored cross-validation training using helper functions to reduce repetition.
@@ -1591,6 +1593,9 @@ def train_cross_validate(
             For fold i, file = checkpoint_path.replace('.pt', f'_fold{i}.pt').
         freeze_layers (bool):
             Whether to freeze some or all layers in the model.
+        monitor_metrics, monitor_modes (tuples):
+            Validation metrics that pick each fold's best checkpoint and drive early stopping. A checkpoint is
+            kept only when every listed metric improves at once (default: val kappa up and val loss down).
 
     Returns:
         tuple: (results, overall_acc, overall_f1, overall_kappa, rem_f1, auroc)
@@ -1666,8 +1671,8 @@ def train_cross_validate(
             num_epochs=num_epochs,
             patience=patience,
             checkpoint_path=fold_checkpoint,
-            monitor_metrics=("val_kappa", "val_loss"),  # multi-metric
-            monitor_modes=("max", "min"),
+            monitor_metrics=monitor_metrics,  # multi-metric: all must improve at once
+            monitor_modes=monitor_modes,
             model_name=model_name,  # if special logic needed (gradient clipping for insightsleepnet)
         )
 
