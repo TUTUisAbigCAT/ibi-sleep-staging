@@ -26,6 +26,9 @@ Arms (the label never changes, only the 30-s IBI window):
                        night <SID>__copy.npz, the night the inner arm (gen:..., or real) would give; the training
                        set doubles (run_folds.py trains on both). Validation and test stay single and real.
                        The folder is named aug_<inner name>, e.g. aug_gen_Deep, aug_gen_N1-N2, aug_gen_all.
+  aug<s>:<arm>         the same for a random share s of the training participants only (drawn per fold from
+                       --seed): aug0.5:gen:all adds a generated night for every second participant, folder
+                       aug50_gen_all. The others keep their real night alone.
 Random epochs are drawn per (fold, participant) from --seed, so gen:random and shuffled:random swap the
 same epochs. A replaced NPZ keeps every key and adds `replaced` (1 per replaced 25 Hz sample) and
 `replacement` (the arm). OUT/<arm>/fold<k>/manifest.json lists the files and the replaced epochs per stage.
@@ -36,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -67,14 +71,21 @@ def parse_args(argv=None):
 
 
 def parse_arm(spec):
-    """(name, source, stages or None, fraction or None, augment)."""
-    if spec.startswith("aug:"):
-        name, source, stages, fraction, inner_aug = parse_arm(spec[len("aug:"):])
+    """(name, source, stages or None, fraction or None, augment): augment is the share of training participants
+    that get a copy (0: no augmentation)."""
+    head, _, rest = spec.partition(":")
+    match = re.fullmatch(r"aug(\d*\.?\d+)?", head)
+    if match and rest:
+        share = float(match.group(1)) if match.group(1) else 1.0
+        if not 0 < share <= 1:
+            raise ValueError(f"arm {spec!r}: the augmented share must be in (0, 1]")
+        name, source, stages, fraction, inner_aug = parse_arm(rest)
         if inner_aug or source == "shuffled":
             raise ValueError(f"arm {spec!r}: augmentation takes real or a gen: arm")
-        return f"aug_{name}", source, stages, fraction, True
+        prefix = "aug" if share == 1 else f"aug{round(share * 100):g}"
+        return f"{prefix}_{name}", source, stages, fraction, share
     if spec == "real":
-        return "real", None, None, None, False
+        return "real", None, None, None, 0.0
     source, _, what = spec.partition(":")
     if source not in ("gen", "shuffled") or not what:
         raise ValueError(f"arm {spec!r}: use real, gen:<stages|random<f>> or shuffled:<stages|random<f>>")
@@ -82,16 +93,16 @@ def parse_arm(spec):
         fraction = float(what[len("random"):])
         if not 0 < fraction <= 1:
             raise ValueError(f"arm {spec!r}: the random share must be in (0, 1]")
-        return f"{source}_random{round(fraction * 100):g}", source, None, fraction, False
+        return f"{source}_random{round(fraction * 100):g}", source, None, fraction, 0.0
     if what == "all":
         if source != "gen":
             raise ValueError(f"arm {spec!r}: all is for gen only")
-        return "gen_all", source, ALL, None, False
+        return "gen_all", source, ALL, None, 0.0
     stages = what.split(",")
     unknown = [s for s in stages if s not in STAGE_CODES]
     if unknown:
         raise ValueError(f"arm {spec!r}: unknown stages {unknown}; use {sorted(STAGE_CODES)}")
-    return f"{source}_{'-'.join(stages)}", source, tuple(stages), None, False
+    return f"{source}_{'-'.join(stages)}", source, tuple(stages), None, 0.0
 
 
 def epoch_stages(night):
@@ -158,10 +169,17 @@ def build_fold(fold, arms, real_dir, generated_dir, output, seed):
                         replaced={})
         for s in fold["val"] + fold["test"]:
             link(real_dir / f"{s}.npz", folder / f"{s}.npz")
+        copied = set(fold["train"])
+        if 0 < augment < 1:                                                 # a share of the participants only
+            pick = np.random.default_rng([seed, fold["fold"], 2])
+            copied = set(pick.choice(sorted(fold["train"]), size=int(round(augment * len(fold["train"]))),
+                                     replace=False).tolist())
         for s in fold["train"]:
             target = folder / f"{s}{COPY if augment else ''}.npz"
             if augment:
                 link(real_dir / f"{s}.npz", folder / f"{s}.npz")            # the real night stays in training
+                if s not in copied:
+                    continue
             if source is None:
                 link(real_dir / f"{s}.npz", target)
                 continue
@@ -188,11 +206,12 @@ def build_fold(fold, arms, real_dir, generated_dir, output, seed):
         manifest["replaced_share_of_training_epochs"] = (total / sum(stages[s].size for s in fold["train"])
                                                          if fold["train"] else 0.0)
         if augment:
-            manifest["copies"] = [f"{s}{COPY}.npz" for s in fold["train"]]
+            manifest["copies"] = [f"{s}{COPY}.npz" for s in fold["train"] if s in copied]
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
         print(f"  {name:22s} fold {fold['fold']}: {total} epochs replaced "
               f"({manifest['replaced_share_of_training_epochs']:.1%} of the training epochs)"
-              + (f", {len(fold['train'])} copies added to {len(fold['train'])} real training nights" if augment else ""))
+              + (f", {len(manifest['copies'])} copies added to {len(fold['train'])} real training nights"
+                 if augment else ""))
 
 
 def main(argv=None):

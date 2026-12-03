@@ -116,7 +116,18 @@ class ReplacementSetsTest(unittest.TestCase):
         self.assertTrue(manifest["augment"])
         self.assertEqual(len(manifest["copies"]), 6)
         self.assertAlmostEqual(manifest["replaced_share_of_training_epochs"], 1.0)
-        for bad in ("aug:shuffled:REM", "shuffled:all", "aug:aug:gen:REM"):
+        half = self.run_script("aug0.5:gen:all", out="aug_half")
+        self.assertEqual(half, ["aug50_gen_all"])
+        folder = self.folder / "aug_half" / "aug50_gen_all" / "fold0"
+        copies = sorted(p.name for p in folder.glob("*__copy.npz"))
+        self.assertEqual(len(copies), 3)                                         # every second of 6 participants
+        self.assertTrue(all(c[:-len("__copy.npz")] in self.sids[:6] for c in copies))
+        self.assertTrue(all((folder / f"{sid}.npz").is_symlink() for sid in self.sids))
+        self.assertEqual(sorted(json.loads((folder / "manifest.json").read_text())["copies"]), copies)
+        again = self.run_script("aug0.5:gen:all", out="aug_half_again")
+        self.assertEqual(sorted(p.name for p in (self.folder / "aug_half_again" / again[0] / "fold0").glob("*__copy.npz")),
+                         copies)                                                 # the same participants each time
+        for bad in ("aug:shuffled:REM", "shuffled:all", "aug:aug:gen:REM", "aug1.5:gen:all", "aug0:gen:all"):
             with self.assertRaises(ValueError):
                 self.run_script(bad, out="bad_" + bad.replace(":", "_"))
 
