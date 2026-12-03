@@ -235,3 +235,44 @@ def test_run_folds_trains_on_augmented_copies(experiment):
         run_folds.main(common)
     result = json.loads((out / "mambasleepnet_sel-kappa" / "aug_gen_Deep-REM" / "seed0" / "results.json").read_text())
     assert [p["training_nights"] for p in result["per_fold"]] == [2 * len(f["train"]) for f in folds]
+
+
+def test_bias_tuning_lifts_an_underpredicted_class():
+    import ensemble_eval
+
+    rng = np.random.default_rng(0)
+    true = rng.integers(0, 3, 600)
+    logits = np.eye(3)[true] * 1.0 + rng.normal(0, 0.6, (600, 3))
+    logits[:, 2] -= 1.2                                                   # class 2 almost never predicted
+    logp = logits - np.log(np.exp(logits).sum(1, keepdims=True))
+    import run_folds
+    before = run_folds.scores(true, logp.argmax(1), 3)["macro_f1"]
+    bias, after = ensemble_eval.tune_bias(true, logp, 3, "macro_f1")
+    assert bias[0] == 0 and bias[2] > 0.5
+    assert after > before + 0.05
+
+
+def test_ensemble_eval_matches_single_runs(experiment):
+    import ensemble_eval
+    import run_folds
+
+    folder, _ = experiment
+    out = folder / "results_ens"
+    common = ["--model", "mambasleepnet", "--folds", str(folder / "folds.json"), "--sets", str(folder / "sets"),
+              "--output-dir", str(out), "--num-workers", "0", "--device", "cpu", "--batch-size", "2",
+              "--model-params", json.dumps(TINY["mambasleepnet"]), "--seeds", "0", "1", "--epochs", "1",
+              "--patience", "1", "--quiet", "--arms", "real", "--select", "kappa"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        run_folds.main(common)
+        results = ensemble_eval.main(["--model", "mambasleepnet", "--folds", str(folder / "folds.json"),
+                                      "--sets", str(folder / "sets"), "--results", str(out / "mambasleepnet_sel-kappa"),
+                                      "--arms", "real", "missing_arm", "--seeds", "0", "1", "--device", "cpu"])
+    assert [r["arm"] for r in results] == ["real"]                          # an arm without checkpoints is skipped
+    rows = results[0]["rows"]
+    assert list(rows) == ["seed 0", "seed 1", "seed mean", "ensemble", "seed 0 + bias", "seed 1 + bias",
+                          "seed mean + bias", "ensemble + bias"]
+    for seed in (0, 1):
+        single = json.loads((out / "mambasleepnet_sel-kappa" / "real" / f"seed{seed}" / "results.json").read_text())
+        assert abs(rows[f"seed {seed}"]["kappa"] - single["pooled"]["kappa"]) < 1e-9       # same as the run itself
+        assert rows[f"seed {seed}"]["confusion"] == single["pooled"]["confusion"]
+    assert (out / "mambasleepnet_sel-kappa" / "ensemble_real_missing_arm.json").is_file()
