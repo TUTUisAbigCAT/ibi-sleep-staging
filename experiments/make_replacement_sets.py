@@ -29,6 +29,11 @@ Arms (the label never changes, only the 30-s IBI window):
   aug<s>:<arm>         the same for a random share s of the training participants only (drawn per fold from
                        --seed): aug0.5:gen:all adds a generated night for every second participant, folder
                        aug50_gen_all. The others keep their real night alone.
+  aug<k>x:<arm>        k copies per training participant, copy j from the j-th --generated folder
+                       (<SID>__copy.npz, <SID>__copy2.npz, ...): aug2x:gen:all with two --generated folders
+                       (two nights generated with different seeds) triples the training set, folder
+                       aug2x_gen_all. The k folders must differ: the same night twice adds no new data.
+--generated takes one folder pattern, or several (the first one serves every other arm).
 Random epochs are drawn per (fold, participant) from --seed, so gen:random and shuffled:random swap the
 same epochs. A replaced NPZ keeps every key and adds `replaced` (1 per replaced 25 Hz sample) and
 `replacement` (the arm). OUT/<arm>/fold<k>/manifest.json lists the files and the replaced epochs per stage.
@@ -53,6 +58,15 @@ import numpy as np
 EPOCH = 750
 STAGE_CODES = dict(W=0, N1=1, N2=2, Deep=3, REM=4)
 ALL = ("all",)                                    # gen:all, every epoch of the night
+
+
+class Augment(float):
+    """The share of training participants that get copies (a float, so 0 means none), and how many copies."""
+
+    def __new__(cls, share, copies=1):
+        obj = super().__new__(cls, share)
+        obj.copies = copies
+        return obj
 COPY = "__copy"                                   # augmentation: <SID>__copy.npz next to the real <SID>.npz
 DEFAULT_ARMS = ("real", "gen:Deep", "gen:REM", "gen:Deep,REM", "gen:random0.2", "shuffled:Deep", "shuffled:REM",
                 "shuffled:random0.2")
@@ -62,7 +76,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--folds", type=Path, required=True)
     parser.add_argument("--real", type=Path, required=True, help="folder of real night NPZ files (all participants)")
-    parser.add_argument("--generated", required=True, help="folder of a fold's generated night NPZ, with {fold}")
+    parser.add_argument("--generated", nargs="+", required=True,
+                        help="folder of a fold's generated night NPZ, with {fold}; several for aug<k>x arms")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--arms", nargs="+", default=list(DEFAULT_ARMS))
     parser.add_argument("--only-folds", type=int, nargs="*", default=None)
@@ -74,16 +89,17 @@ def parse_arm(spec):
     """(name, source, stages or None, fraction or None, augment): augment is the share of training participants
     that get a copy (0: no augmentation)."""
     head, _, rest = spec.partition(":")
-    match = re.fullmatch(r"aug(\d*\.?\d+)?", head)
+    match = re.fullmatch(r"aug(?:(\d+)x|(\d*\.?\d+))?", head)
     if match and rest:
-        share = float(match.group(1)) if match.group(1) else 1.0
-        if not 0 < share <= 1:
-            raise ValueError(f"arm {spec!r}: the augmented share must be in (0, 1]")
+        copies = int(match.group(1)) if match.group(1) else 1
+        share = float(match.group(2)) if match.group(2) else 1.0
+        if not 0 < share <= 1 or copies < 1:
+            raise ValueError(f"arm {spec!r}: the augmented share must be in (0, 1] and copies >= 1")
         name, source, stages, fraction, inner_aug = parse_arm(rest)
         if inner_aug or source == "shuffled":
             raise ValueError(f"arm {spec!r}: augmentation takes real or a gen: arm")
-        prefix = "aug" if share == 1 else f"aug{round(share * 100):g}"
-        return f"{prefix}_{name}", source, stages, fraction, share
+        prefix = f"aug{copies}x" if copies > 1 else ("aug" if share == 1 else f"aug{round(share * 100):g}")
+        return f"{prefix}_{name}", source, stages, fraction, Augment(share, copies)
     if spec == "real":
         return "real", None, None, None, 0.0
     source, _, what = spec.partition(":")
@@ -142,7 +158,11 @@ def link(source, target):
         shutil.copy2(source, target)
 
 
-def build_fold(fold, arms, real_dir, generated_dir, output, seed):
+def copy_name(sid, j):
+    return f"{sid}{COPY}.npz" if j == 0 else f"{sid}{COPY}{j + 1}.npz"
+
+
+def build_fold(fold, arms, real_dir, generated_dirs, output, seed):
     sids = sorted(fold["train"] + fold["val"] + fold["test"])
     missing = [s for s in sids if not (real_dir / f"{s}.npz").is_file()]
     if missing:
@@ -151,12 +171,17 @@ def build_fold(fold, arms, real_dir, generated_dir, output, seed):
     stages = {s: epoch_stages(real[s]) for s in fold["train"]}
     generated = {}
     if any(source == "gen" for _, source, _, _, _ in arms):
-        lost = [s for s in fold["train"] if not (generated_dir / f"{s}.npz").is_file()]
-        if lost:
-            raise SystemExit(f"fold {fold['fold']}: no generated night for {lost} in {generated_dir}")
-        for s in fold["train"]:
-            generated[s] = load(generated_dir / f"{s}.npz")
-            check_same_night(real[s], generated[s], s)
+        needed = max(getattr(a[4], "copies", 1) for a in arms if a[1] == "gen")
+        if needed > len(generated_dirs):
+            raise SystemExit(f"{needed} copies need {needed} --generated folders, got {len(generated_dirs)}")
+        for j, generated_dir in enumerate(generated_dirs[:needed]):
+            lost = [s for s in fold["train"] if not (generated_dir / f"{s}.npz").is_file()]
+            if lost:
+                raise SystemExit(f"fold {fold['fold']}: no generated night for {lost} in {generated_dir}")
+            generated[j] = {}
+            for s in fold["train"]:
+                generated[j][s] = load(generated_dir / f"{s}.npz")
+                check_same_night(real[s], generated[j][s], s)
     pool = {}                                     # stage code -> list of (sid, epoch) of real training windows
     for s in fold["train"]:
         for e, code in enumerate(stages[s]):
@@ -174,39 +199,28 @@ def build_fold(fold, arms, real_dir, generated_dir, output, seed):
             pick = np.random.default_rng([seed, fold["fold"], 2])
             copied = set(pick.choice(sorted(fold["train"]), size=int(round(augment * len(fold["train"]))),
                                      replace=False).tolist())
+        copies = getattr(augment, "copies", 1)
         for s in fold["train"]:
-            target = folder / f"{s}{COPY if augment else ''}.npz"
             if augment:
                 link(real_dir / f"{s}.npz", folder / f"{s}.npz")            # the real night stays in training
                 if s not in copied:
                     continue
-            if source is None:
-                link(real_dir / f"{s}.npz", target)
-                continue
-            epochs = chosen_epochs(stages[s], wanted, fraction, seed, fold["fold"], s)
-            night = {k: v.copy() for k, v in real[s].items()}
-            data = night["data"].reshape(-1, EPOCH)
-            mask = np.zeros(data.shape, dtype=np.uint8)
-            rng = np.random.default_rng([seed, fold["fold"], zlib.crc32(s.encode()), 1])
-            for e in epochs:
-                if source == "gen":
-                    data[e] = generated[s]["data"].reshape(-1, EPOCH)[e]
-                else:
-                    candidates = [c for c in pool[int(stages[s][e])] if c[0] != s] or pool[int(stages[s][e])]
-                    other, k = candidates[int(rng.integers(len(candidates)))]
-                    data[e] = real[other]["data"].reshape(-1, EPOCH)[k]
-                mask[e] = 1
-            night["data"] = data.reshape(real[s]["data"].shape)
-            night["replaced"] = mask.reshape(-1)
-            night["replacement"] = np.array(name)
-            np.savez_compressed(target, **night)
-            by_stage = {n: int(np.isin(stages[s][epochs], [c]).sum()) for n, c in STAGE_CODES.items()}
-            manifest["replaced"][s] = dict(epochs=int(epochs.size), of=int(stages[s].size), by_stage=by_stage)
+            for j in range(copies):
+                target = folder / (copy_name(s, j) if augment else f"{s}.npz")
+                if source is None:
+                    link(real_dir / f"{s}.npz", target)
+                    continue
+                epochs = write_night(real, generated.get(j), pool, stages, s, wanted, fraction, seed, fold, source,
+                                     name, target)
+                if j == 0:
+                    by_stage = {n: int(np.isin(stages[s][epochs], [c]).sum()) for n, c in STAGE_CODES.items()}
+                    manifest["replaced"][s] = dict(epochs=int(epochs.size) * copies, of=int(stages[s].size),
+                                                   by_stage=by_stage)
         total = sum(v["epochs"] for v in manifest["replaced"].values())
         manifest["replaced_share_of_training_epochs"] = (total / sum(stages[s].size for s in fold["train"])
                                                          if fold["train"] else 0.0)
         if augment:
-            manifest["copies"] = [f"{s}{COPY}.npz" for s in fold["train"] if s in copied]
+            manifest["copies"] = [copy_name(s, j) for s in fold["train"] if s in copied for j in range(copies)]
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
         print(f"  {name:22s} fold {fold['fold']}: {total} epochs replaced "
               f"({manifest['replaced_share_of_training_epochs']:.1%} of the training epochs)"
@@ -214,10 +228,36 @@ def build_fold(fold, arms, real_dir, generated_dir, output, seed):
                  if augment else ""))
 
 
+def write_night(real, generated, pool, stages, s, wanted, fraction, seed, fold, source, name, target):
+    """The real night of s with the arm's epochs replaced, saved to target; returns the replaced epochs."""
+    epochs = chosen_epochs(stages[s], wanted, fraction, seed, fold["fold"], s)
+    night = {k: v.copy() for k, v in real[s].items()}
+    data = night["data"].reshape(-1, EPOCH)
+    mask = np.zeros(data.shape, dtype=np.uint8)
+    rng = np.random.default_rng([seed, fold["fold"], zlib.crc32(s.encode()), 1])
+    for e in epochs:
+        if source == "gen":
+            data[e] = generated[s]["data"].reshape(-1, EPOCH)[e]
+        else:
+            candidates = [c for c in pool[int(stages[s][e])] if c[0] != s] or pool[int(stages[s][e])]
+            other, k = candidates[int(rng.integers(len(candidates)))]
+            data[e] = real[other]["data"].reshape(-1, EPOCH)[k]
+        mask[e] = 1
+    night["data"] = data.reshape(real[s]["data"].shape)
+    night["replaced"] = mask.reshape(-1)
+    night["replacement"] = np.array(name)
+    np.savez_compressed(target, **night)
+    return epochs
+
+
 def main(argv=None):
     args = parse_args(argv)
     folds = json.loads(args.folds.read_text(encoding="utf-8"))["folds"]
     arms = [parse_arm(a) for a in args.arms]
+    for name, source, _, _, aug in arms:
+        k = getattr(aug, "copies", 1)
+        if source == "gen" and k > 1 and len(set(args.generated[:k])) < k:
+            raise SystemExit(f"{name}: needs {k} different --generated folders (the same night twice adds no data)")
     names = [a[0] for a in arms]
     if len(set(names)) != len(names):
         raise SystemExit(f"repeated arms: {names}")
@@ -229,11 +269,12 @@ def main(argv=None):
     for fold in folds:
         if args.only_folds is not None and fold["fold"] not in args.only_folds:
             continue
-        generated_dir = Path(args.generated.format(fold=fold["fold"])).expanduser().resolve()
-        build_fold(fold, arms, real_dir, generated_dir, output, args.seed)
+        generated_dirs = [Path(g.format(fold=fold["fold"])).expanduser().resolve() for g in args.generated]
+        build_fold(fold, arms, real_dir, generated_dirs, output, args.seed)
     log = output / "arms.json"                                    # one entry per invocation
     runs = json.loads(log.read_text(encoding="utf-8")) if log.is_file() else []
-    runs.append(dict(folds=str(args.folds.resolve()), real=str(real_dir), generated=args.generated, arms=args.arms,
+    runs.append(dict(folds=str(args.folds.resolve()), real=str(real_dir),
+                     generated=args.generated[0] if len(args.generated) == 1 else args.generated, arms=args.arms,
                      names=names, seed=args.seed, only_folds=args.only_folds))
     log.write_text(json.dumps(runs, indent=1), encoding="utf-8")
     print(f"output: {output}")

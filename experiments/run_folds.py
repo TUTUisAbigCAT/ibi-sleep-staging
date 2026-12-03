@@ -137,8 +137,9 @@ def set_seed(seed):
 
 
 def training_ids(folder, fold):
-    """The fold's training nights in an arm folder: every training participant, plus <SID>__copy if there."""
-    copies = [f"{s}__copy" for s in fold["train"] if (Path(folder) / f"{s}__copy.npz").is_file()]
+    """The fold's training nights in an arm folder: every training participant, plus <SID>__copy, <SID>__copy2, ...
+    where there."""
+    copies = [p.stem for s in fold["train"] for p in sorted(Path(folder).glob(f"{s}__copy*.npz"))]
     return list(fold["train"]) + copies
 
 

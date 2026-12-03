@@ -131,6 +131,44 @@ class ReplacementSetsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_script(bad, out="bad_" + bad.replace(":", "_"))
 
+    def test_several_generated_copies(self):
+        import make_replacement_sets
+        import run_folds
+
+        rng = np.random.default_rng(5)
+        second = self.folder / "gen2_fold0"
+        second.mkdir()
+        for sid in self.sids:
+            np.savez_compressed(second / f"{sid}.npz", **night(self.stages[sid], 20.0, rng))   # a second generation
+        args = ["--folds", str(self.folds), "--real", str(self.real), "--output-dir", str(self.folder / "aug3")]
+        with contextlib.redirect_stdout(io.StringIO()):
+            names = make_replacement_sets.main(args + ["--generated", str(self.folder / "gen_fold{fold}"),
+                                                       str(self.folder / "gen2_fold{fold}"), "--arms", "aug2x:gen:all"])
+        self.assertEqual(names, ["aug2x_gen_all"])
+        folder = self.folder / "aug3" / "aug2x_gen_all" / "fold0"
+        for sid in self.sids[:6]:
+            first = np.load(folder / f"{sid}__copy.npz")["data"]
+            other = np.load(folder / f"{sid}__copy2.npz")["data"]
+            self.assertTrue(((first > 5) & (first < 15)).all())                 # from the first generation
+            self.assertTrue((other > 15).all())                                  # from the second
+        fold = json.loads(self.folds.read_text())["folds"][0]
+        ids = run_folds.training_ids(folder, fold)
+        self.assertEqual(len(ids), 18)                                           # 6 real + 2 x 6 generated
+        self.assertEqual(ids[:6], fold["train"])
+        manifest = json.loads((folder / "manifest.json").read_text())
+        self.assertEqual(len(manifest["copies"]), 12)
+        self.assertAlmostEqual(manifest["replaced_share_of_training_epochs"], 2.0)
+        with self.assertRaises(SystemExit):                                      # the same night twice: refused
+            make_replacement_sets.main(["--folds", str(self.folds), "--real", str(self.real),
+                                        "--output-dir", str(self.folder / "aug3b"),
+                                        "--generated", str(self.folder / "gen_fold{fold}"),
+                                        str(self.folder / "gen_fold{fold}"), "--arms", "aug2x:gen:all"])
+        with self.assertRaises(SystemExit):                                      # too few folders
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_replacement_sets.main(["--folds", str(self.folds), "--real", str(self.real),
+                                            "--output-dir", str(self.folder / "aug3c"),
+                                            "--generated", str(self.folder / "gen_fold{fold}"), "--arms", "aug2x:gen:all"])
+
     def test_mismatched_nights_are_refused(self):
         rng = np.random.default_rng(1)
         np.savez_compressed(self.folder / "gen_fold0" / "S001.npz", **night(np.zeros(40, int), 10.0, rng))
