@@ -82,6 +82,9 @@ def parse_args(argv=None):
     parser.add_argument("--arms", nargs="+", default=list(DEFAULT_ARMS))
     parser.add_argument("--only-folds", type=int, nargs="*", default=None)
     parser.add_argument("--seed", type=int, default=20261124)
+    parser.add_argument("--suffix", default=None,
+                        help="appended to every arm name (aug:gen:all with --suffix ctx -> aug_gen_all_ctx), to keep "
+                             "arms from another generator apart from earlier ones")
     return parser.parse_args(argv)
 
 
@@ -254,6 +257,10 @@ def main(argv=None):
     args = parse_args(argv)
     folds = json.loads(args.folds.read_text(encoding="utf-8"))["folds"]
     arms = [parse_arm(a) for a in args.arms]
+    if args.suffix is not None:
+        if not re.fullmatch(r"[A-Za-z0-9]+", args.suffix):
+            raise SystemExit(f"--suffix {args.suffix!r}: letters and digits only")
+        arms = [(f"{a[0]}_{args.suffix}",) + tuple(a[1:]) for a in arms]
     for name, source, _, _, aug in arms:
         k = getattr(aug, "copies", 1)
         if source == "gen" and k > 1 and len(set(args.generated[:k])) < k:

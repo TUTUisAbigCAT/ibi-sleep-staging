@@ -169,6 +169,23 @@ class ReplacementSetsTest(unittest.TestCase):
                                             "--output-dir", str(self.folder / "aug3c"),
                                             "--generated", str(self.folder / "gen_fold{fold}"), "--arms", "aug2x:gen:all"])
 
+    def test_suffix_keeps_another_generator_apart(self):
+        import make_replacement_sets
+        import run_folds
+
+        args = ["--folds", str(self.folds), "--real", str(self.real), "--generated", str(self.folder / "gen_fold{fold}"),
+                "--output-dir", str(self.folder / "ctx")]
+        with contextlib.redirect_stdout(io.StringIO()):
+            names = make_replacement_sets.main(args + ["--arms", "aug:gen:all", "real", "--suffix", "ctx"])
+        self.assertEqual(names, ["aug_gen_all_ctx", "real_ctx"])
+        folder = self.folder / "ctx" / "aug_gen_all_ctx" / "fold0"
+        fold = json.loads(self.folds.read_text())["folds"][0]
+        self.assertEqual(len(run_folds.training_ids(folder, fold)), 12)          # 6 real + 6 generated
+        self.assertEqual(json.loads((folder / "manifest.json").read_text())["arm"], "aug_gen_all_ctx")
+        with self.assertRaises(SystemExit):
+            make_replacement_sets.main(args[:-1] + [str(self.folder / "ctx2"), "--arms", "aug:gen:all",
+                                                    "--suffix", "c-x"])
+
     def test_mismatched_nights_are_refused(self):
         rng = np.random.default_rng(1)
         np.savez_compressed(self.folder / "gen_fold0" / "S001.npz", **night(np.zeros(40, int), 10.0, rng))
