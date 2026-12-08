@@ -276,3 +276,60 @@ def test_ensemble_eval_matches_single_runs(experiment):
         assert abs(rows[f"seed {seed}"]["kappa"] - single["pooled"]["kappa"]) < 1e-9       # same as the run itself
         assert rows[f"seed {seed}"]["confusion"] == single["pooled"]["confusion"]
     assert (out / "mambasleepnet_sel-kappa" / "ensemble_real_missing_arm.json").is_file()
+
+
+def test_weighted_loss_matches_cross_entropy_and_drops_zero_weight_nights():
+    import torch
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "modeling"))
+    import engine
+
+    torch.manual_seed(0)
+    outputs, labels = torch.randn(12, 4), torch.tensor([0, 1, 2, 3, -1, 1, 1, 0, 2, 3, 3, -1])
+    loss = torch.nn.CrossEntropyLoss(weight=torch.tensor([0.5, 1.0, 2.0, 1.5]), ignore_index=-1)
+    same = engine.weighted_loss(loss, outputs, labels, torch.ones(12))
+    assert torch.allclose(same, loss(outputs, labels))
+    keep = torch.tensor([1.0] * 6 + [0.0] * 6)                      # the second night counts nothing
+    assert torch.allclose(engine.weighted_loss(loss, outputs, labels, keep), loss(outputs[:6], labels[:6]))
+    half = engine.weighted_loss(loss, outputs, labels, torch.tensor([1.0] * 6 + [0.5] * 6))
+    lo, hi = sorted([loss(outputs[:6], labels[:6]).item(), loss(outputs[6:], labels[6:]).item()])
+    assert lo - 1e-6 <= half.item() <= hi + 1e-6
+
+
+def test_run_folds_generated_weight_and_finetune(experiment):
+    import make_replacement_sets
+    import run_folds
+
+    folder, _ = experiment
+    sets = folder / "sets_aug_w"
+    with contextlib.redirect_stdout(io.StringIO()):
+        make_replacement_sets.main(["--folds", str(folder / "folds.json"), "--real", str(folder / "real"),
+                                    "--generated", str(folder / "gen"), "--output-dir", str(sets),
+                                    "--arms", "aug:gen:all", "real"])
+    folds = json.loads((folder / "folds.json").read_text())["folds"]
+    arm = sets / "aug_gen_all" / "fold0"
+    ids = run_folds.training_ids(arm, folds[0])
+    _, data_setup, _ = run_folds.import_modeling()
+    batch = next(iter(run_folds.loader(data_setup, arm, ids, len(ids), False, 0, 0.25)))
+    assert len(batch) == 5
+    assert sorted(batch[4].tolist()) == sorted([1.0] * len(folds[0]["train"]) + [0.25] * len(folds[0]["train"]))
+    out = folder / "results_w"
+    common = ["--model", "mambasleepnet", "--folds", str(folder / "folds.json"), "--sets", str(sets),
+              "--output-dir", str(out), "--num-workers", "0", "--device", "cpu", "--batch-size", "2",
+              "--model-params", json.dumps(TINY["mambasleepnet"]), "--seeds", "0", "--epochs", "1",
+              "--patience", "1", "--quiet", "--select", "kappa"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        run_folds.main(common + ["--arms", "real"])
+        run_folds.main(common + ["--arms", "aug_gen_all", "--generated-weight", "0.5"])
+        summary = run_folds.main(common + ["--arms", "aug_gen_all", "--finetune-real"])
+    run = out / "mambasleepnet_sel-kappa"
+    weighted = json.loads((run / "aug_gen_all_gw0.5" / "seed0" / "results.json").read_text())
+    assert weighted["arm"] == "aug_gen_all_gw0.5" and weighted["data_arm"] == "aug_gen_all"
+    assert weighted["settings"]["generated_weight"] == 0.5
+    tuned = json.loads((run / "aug_gen_all_ft" / "seed0" / "results.json").read_text())
+    for row in tuned["per_fold"]:
+        assert row["finetune"]["kept"] in ("first", "finetuned")
+        assert row["finetune"]["val_kappa_first"] is not None
+    assert {"real", "aug_gen_all_gw0.5", "aug_gen_all_ft"} <= set(summary)
+    assert "diff_vs_real_mean" in summary["aug_gen_all_ft"]["kappa"]
+    with pytest.raises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+        run_folds.main(common + ["--arms", "aug_gen_all", "--generated-weight", "-1"])

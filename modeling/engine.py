@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 import numpy as np
 import traceback
 from tqdm.auto import tqdm
@@ -314,6 +315,18 @@ def forward_pass_with_mask(model, X, y, lengths, device, task, model_name=None):
 
     return masked_outputs, masked_labels, predicted, pred_probs, mask, outputs
 
+def weighted_loss(loss_fn, outputs, labels, step_weights):
+    """loss_fn's cross-entropy (its class weights and ignore_index) with one more weight per time step: the mean
+    of w_step * w_class * nll over the valid steps, divided by the sum of w_step * w_class. With every step weight 1
+    it equals loss_fn(outputs, labels)."""
+    class_weight = getattr(loss_fn, "weight", None)
+    ignore = getattr(loss_fn, "ignore_index", -100)
+    nll = F.cross_entropy(outputs, labels, weight=class_weight, ignore_index=ignore, reduction="none")
+    valid = (labels != ignore).float()
+    per_class = class_weight[labels.clamp(min=0)] if class_weight is not None else torch.ones_like(valid)
+    return (nll * step_weights).sum() / (step_weights * per_class * valid).sum().clamp(min=1e-12)
+
+
 def train_step(model, dataloader, loss_fn, optimizer, device, model_name="watchsleepnet", task="sleep_staging"):
     model.train()
     train_loss = 0.0
@@ -325,12 +338,15 @@ def train_step(model, dataloader, loss_fn, optimizer, device, model_name="watchs
     for batch_idx, batch_data in enumerate(
         tqdm(dataloader, desc=f"Training Batch", leave=False)
     ):
-        # Check how many items are returned by the dataloader
+        # Check how many items are returned by the dataloader (a fifth: one loss weight per night)
+        night_weights = None
         if len(batch_data) == 3:
             X, y, lengths = batch_data
             AHIs = None
         elif len(batch_data) == 4:
             X, y, lengths, AHIs = batch_data
+        elif len(batch_data) == 5:
+            X, y, lengths, AHIs, night_weights = batch_data
         else:
             raise ValueError(f"Batch has unexpected number of items: {len(batch_data)}")
 
@@ -341,7 +357,11 @@ def train_step(model, dataloader, loss_fn, optimizer, device, model_name="watchs
                 model, X, y, lengths, device, task, model_name
             )
             # Compute the loss using the masked outputs and labels
-            loss = loss_fn(masked_outputs, masked_labels)
+            if night_weights is None:
+                loss = loss_fn(masked_outputs, masked_labels)
+            else:
+                steps = night_weights.to(masked_outputs.device).float().unsqueeze(1).expand(-1, mask.shape[1])[mask]
+                loss = weighted_loss(loss_fn, masked_outputs, masked_labels, steps)
 
             # Check for NaNs in loss
             if torch.isnan(loss):
@@ -423,7 +443,8 @@ def validate_step(model, dataloader, loss_fn, device, task="sleep_staging"):
     all_probabilities = []
 
     with torch.no_grad():
-        for X, y, lengths, AHIs in tqdm(dataloader, desc="Validation Batch", leave=False):
+        for batch_data in tqdm(dataloader, desc="Validation Batch", leave=False):
+            X, y, lengths = batch_data[:3]
             masked_outputs, masked_labels, predicted, pred_probs, mask, outputs = forward_pass_with_mask(
                 model, X, y, lengths, device, task
             )

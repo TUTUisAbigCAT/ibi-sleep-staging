@@ -27,6 +27,15 @@ over all finished runs, RESULTS/<run>/summary.csv and summary.json: mean and SD 
 metrics and the difference to the "real" arm per seed (same seeds, same folds, same weighting). <run> is the
 model, then _cw-<scheme> with class weights and _sel-kappa with --select kappa (so runs with different settings
 never mix). A finished run is not repeated. --check loads one batch of every loader of the first arm and runs the model on it (no training).
+
+Two ways to use the generated nights of an augmentation arm differently (the result folder gets the arm's name
+plus a tag, so these runs sit next to the plain ones and are compared with "real" in the same summary):
+  --generated-weight W   every <SID>__copy* night counts W in the training loss (real nights 1): the mean over
+                         the training steps of w_night * w_class * cross-entropy; tag _gw<W>.
+  --finetune-real        after training as usual, train each fold again from its checkpoint on the real training
+                         nights only (learning rate times --finetune-lr-scale, same early stopping and checkpoint
+                         rule), then keep whichever of the two checkpoints has the higher validation kappa (recorded
+                         per fold); tag _ft.
 """
 from __future__ import annotations
 
@@ -65,6 +74,12 @@ def parse_args(argv=None):
                         help="per-class cross-entropy weights from each fold's training labels (default none)")
     parser.add_argument("--select", choices=["kappa-and-loss", "kappa"], default="kappa-and-loss",
                         help="checkpoint and early-stopping rule per fold (default kappa-and-loss, the engine's)")
+    parser.add_argument("--generated-weight", type=float, default=None,
+                        help="loss weight of the generated (<SID>__copy*) training nights, real nights 1")
+    parser.add_argument("--finetune-real", action="store_true",
+                        help="then fine-tune each fold on its real training nights only")
+    parser.add_argument("--finetune-lr-scale", type=float, default=0.1,
+                        help="fine-tuning learning rate = learning rate times this (default 0.1)")
     parser.add_argument("--model-params", default=None, help="JSON overriding model constructor fields (tests)")
     parser.add_argument("--device", default=None)
     parser.add_argument("--check", action="store_true")
@@ -94,6 +109,12 @@ def class_names(data_setup):
 
 
 SELECTION = {"kappa-and-loss": (("val_kappa", "val_loss"), ("max", "min")), "kappa": (("val_kappa",), ("max",))}
+
+
+def arm_tag(args):
+    """What --generated-weight and --finetune-real add to an arm's result name."""
+    tag = f"_gw{args.generated_weight:g}" if args.generated_weight is not None else ""
+    return tag + ("_ft" if args.finetune_real else "")
 
 
 def run_name(args):
@@ -143,12 +164,36 @@ def training_ids(folder, fold):
     return list(fold["train"]) + copies
 
 
-def loader(data_setup, folder, sids, batch_size, shuffle, workers):
+class NightWeights:
+    """A night dataset whose items also carry the night's loss weight (the engine's fifth batch item)."""
+
+    def __init__(self, base, weights):
+        self.base, self.weights = base, list(weights)
+
+    def __len__(self):
+        return len(self.base)
+
+    def __getitem__(self, i):
+        return (*self.base[i], self.weights[i])
+
+    @staticmethod
+    def collate(batch):
+        import torch
+        import data_setup
+
+        x, y, lengths, ahis = data_setup.SSDataset.collate_fn([item[:4] for item in batch])
+        return x, y, lengths, ahis, torch.tensor([item[4] for item in batch], dtype=torch.float32)
+
+
+def loader(data_setup, folder, sids, batch_size, shuffle, workers, generated_weight=None):
     from torch.utils.data import DataLoader
 
     dataset = data_setup.SSDataset(dir=Path(folder), dataset=DATASET, file_list=[f"{s}.npz" for s in sids], task=TASK)
-    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=workers,
-                      collate_fn=data_setup.SSDataset.collate_fn)
+    collate = data_setup.SSDataset.collate_fn
+    if generated_weight is not None:
+        dataset = NightWeights(dataset, [generated_weight if "__copy" in s else 1.0 for s in sids])
+        collate = NightWeights.collate
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=workers, collate_fn=collate)
 
 
 def scores(true, pred, n_classes):
@@ -171,16 +216,17 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
     import torch
 
     config, data_setup, engine = modules
-    output = args.output_dir / run_name(args) / arm / f"seed{seed}"
+    name = arm + arm_tag(args)
+    output = args.output_dir / run_name(args) / name / f"seed{seed}"
     if (output / "results.json").is_file():
-        print(f"{arm} seed {seed}: finished before, kept")
+        print(f"{name} seed {seed}: finished before, kept")
         return json.loads((output / "results.json").read_text(encoding="utf-8"))
     output.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     batch = args.batch_size or model_params.get("BATCH_SIZE", 16)
     set_seed(seed)
     folders = [args.sets / arm / f"fold{f['fold']}" for f in folds]
-    loaders = [(loader(data_setup, d, training_ids(d, f), batch, True, args.num_workers),
+    loaders = [(loader(data_setup, d, training_ids(d, f), batch, True, args.num_workers, args.generated_weight),
                 loader(data_setup, d, f["val"], batch, False, args.num_workers),
                 loader(data_setup, d, f["test"], batch, False, args.num_workers)) for d, f in zip(folders, folds)]
     lr = model_params.get("LEARNING_RATE", 1e-3)
@@ -201,9 +247,11 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
                                     patience=args.patience or model_params.get("PATIENCE", 10), device=device,
                                     monitor_metrics=SELECTION[args.select][0], monitor_modes=SELECTION[args.select][1],
                                     checkpoint_path=checkpoint, freeze_layers=False)
+    finetuned = (finetune_real(arm, seed, folds, folders, loaders, loss_fn, args, modules, model_params, batch, output,
+                               checkpoint, lr, wd, quiet) if args.finetune_real else {})
     per_fold, per_participant, pooled_true, pooled_pred = [], [], [], []
     for k, (fold, folder) in enumerate(zip(folds, folders), start=1):
-        path = checkpoint.replace(".pt", f"_fold{k}.pt")
+        path = finetuned[k]["path"] if finetuned else checkpoint.replace(".pt", f"_fold{k}.pt")
         model, _ = engine.setup_model_and_optimizer(model_name=args.model, model_params=model_params,
                                                     device=device, saved_model_path=None, learning_rate=lr,
                                                     weight_decay=wd, freeze_layers=False)
@@ -217,15 +265,18 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
                                         kappa=s.get("kappa")))
             fold_true.extend(true)
             fold_pred.extend(pred)
+        extra = dict(finetune={k2: v for k2, v in finetuned[k].items() if k2 != "path"}) if finetuned else {}
         per_fold.append(dict(fold=fold["fold"], checkpoint_found=os.path.exists(path),
-                             training_nights=len(training_ids(folder, fold)),
+                             training_nights=len(training_ids(folder, fold)), **extra,
                              **scores(fold_true, fold_pred, len(names))))
         pooled_true.extend(fold_true)
         pooled_pred.extend(fold_pred)
-    result = dict(model=args.model, arm=arm, seed=seed, classes=names,
+    result = dict(model=args.model, arm=name, data_arm=arm, seed=seed, classes=names,
                   pooled=scores(pooled_true, pooled_pred, len(names)),
                   per_fold=per_fold, settings=dict(batch_size=batch, learning_rate=lr, weight_decay=wd,
                   class_weights=dict(scheme=args.class_weights, folds=weighting), selection=args.select,
+                  generated_weight=args.generated_weight,
+                  finetune_real=dict(lr_scale=args.finetune_lr_scale) if args.finetune_real else None,
                   epochs=args.epochs or model_params.get("NUM_EPOCHS"), patience=args.patience or model_params.get("PATIENCE"),
                   model={k: v for k, v in model_params.items() if isinstance(v, (int, float, str, bool))}))
     with (output / "per_fold.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -240,9 +291,51 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
         writer.writerows(per_participant)
     (output / "results.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
     p = result["pooled"]
-    print(f"{run_name(args)} {arm} seed {seed}: accuracy {p['accuracy']:.3f}, kappa {p['kappa']:.3f}, macro F1 {p['macro_f1']:.3f}, "
+    print(f"{run_name(args)} {name} seed {seed}: accuracy {p['accuracy']:.3f}, kappa {p['kappa']:.3f}, macro F1 {p['macro_f1']:.3f}, "
           + ", ".join(f"F1 {n} {v:.3f}" for n, v in zip(names, p["f1"])))
     return result
+
+
+def finetune_real(arm, seed, folds, folders, loaders, loss_fn, args, modules, model_params, batch, output,
+                  checkpoint, lr, wd, quiet):
+    """Per fold: train again from the fold's checkpoint on its real training nights only; keep the checkpoint
+    (first or fine-tuned) with the higher validation kappa. Returns {k: dict(path, kept, val kappas)}."""
+    import torch
+
+    _, data_setup, engine = modules
+    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    out = {}
+    for k, (fold, folder, (_, val_loader, test_loader)) in enumerate(zip(folds, folders, loaders), start=1):
+        first = checkpoint.replace(".pt", f"_fold{k}.pt")
+        fold_loss = loss_fn[k - 1] if isinstance(loss_fn, (list, tuple)) else loss_fn
+        real_loader = loader(data_setup, folder, fold["train"], batch, True, args.num_workers)
+        base = str(output / f"{args.model}_finetune{k}.pt")
+        with quiet:
+            engine.train_cross_validate(model_name=args.model, model_params=model_params,
+                                        dataloader_folds=[(real_loader, val_loader, test_loader)],
+                                        saved_model_path=first if os.path.exists(first) else None,
+                                        learning_rate=lr * args.finetune_lr_scale, weight_decay=wd, loss_fn=fold_loss,
+                                        num_epochs=args.epochs or model_params.get("NUM_EPOCHS", 100),
+                                        patience=args.patience or model_params.get("PATIENCE", 10), device=device,
+                                        monitor_metrics=SELECTION[args.select][0],
+                                        monitor_modes=SELECTION[args.select][1], checkpoint_path=base,
+                                        freeze_layers=False)
+        second = base.replace(".pt", "_fold1.pt")
+        kappas = {}
+        for label, path in (("first", first), ("finetuned", second)):
+            if os.path.exists(path):
+                model, _ = engine.setup_model_and_optimizer(model_name=args.model, model_params=model_params,
+                                                            device=device, saved_model_path=None, learning_rate=lr,
+                                                            weight_decay=wd, freeze_layers=False)
+                model.load_state_dict(torch.load(path, map_location=device))
+                with quiet:
+                    kappas[label] = float(engine.validate_step(model, val_loader, fold_loss, device, task=TASK)[3])
+        kept = "finetuned" if kappas.get("finetuned", -2.0) > kappas.get("first", -2.0) else "first"
+        out[k] = dict(path=second if kept == "finetuned" else first, kept=kept,
+                      val_kappa_first=kappas.get("first"), val_kappa_finetuned=kappas.get("finetuned"))
+        print(f"{arm} seed {seed} fold {fold['fold']}: validation kappa {kappas.get('first', float('nan')):.3f} -> "
+              f"{kappas.get('finetuned', float('nan')):.3f} after fine-tuning on real nights, kept {kept}")
+    return out
 
 
 def summarize(output_dir, names):
@@ -288,6 +381,10 @@ def main(argv=None):
     missing = [f"{a}/fold{f['fold']}" for a in arms for f in folds if not (args.sets / a / f"fold{f['fold']}").is_dir()]
     if missing:
         raise SystemExit(f"missing in {args.sets}: {missing}")
+    if args.generated_weight is not None and args.generated_weight < 0:
+        raise SystemExit("--generated-weight must be 0 or more")
+    if args.finetune_lr_scale <= 0:
+        raise SystemExit("--finetune-lr-scale must be positive")
     modules = import_modeling()
     config, data_setup, _ = modules
     names = class_names(data_setup)
