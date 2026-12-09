@@ -16,6 +16,23 @@ from models.watchsleepnet import WatchSleepNet
 from models.insightsleepnet import InsightSleepNet
 from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
 import os
+import random
+
+
+def rng_state():
+    """Every random-number state training draws from (torch CPU and CUDA, numpy, random)."""
+    state = dict(torch=torch.get_rng_state(), numpy=np.random.get_state(), python=random.getstate())
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def set_rng_state(state):
+    torch.set_rng_state(state["torch"])
+    np.random.set_state(state["numpy"])
+    random.setstate(state["python"])
+    if "cuda" in state and torch.cuda.is_available() and len(state["cuda"]) == torch.cuda.device_count():
+        torch.cuda.set_rng_state_all(state["cuda"])
 
 
 class EarlyStoppingAndCheckpoint:
@@ -1572,10 +1589,15 @@ def train_cross_validate(
     freeze_layers=False,
     monitor_metrics=("val_kappa", "val_loss"),
     monitor_modes=("max", "min"),
+    resume=False,
 ):
     """
     Refactored cross-validation training using helper functions to reduce repetition.
     Trains from scratch (unless saved_model_path is specified) for each fold.
+    resume=True (needs checkpoint_path): a fold that finishes training writes <fold checkpoint>.done with the
+    random-number state at that point; a fold whose .done and checkpoint exist is not trained again but
+    evaluated from its checkpoint, with that state restored, so a run stopped part way and started again goes on
+    as the uninterrupted run would (up to GPU nondeterminism).
 
     Args:
         model_name (str): 
@@ -1681,21 +1703,30 @@ def train_cross_validate(
             freeze_layers=freeze_layers,
         )
 
-        # ---- 2) Train for num_epochs with early stopping
-        best_ckpt_path, training_logs = run_training_epochs(
-            model=model,
-            train_dataloader=train_dl,
-            val_dataloader=val_dl,
-            loss_fn=fold_loss,
-            optimizer=optimizer,
-            device=device,
-            num_epochs=num_epochs,
-            patience=patience,
-            checkpoint_path=fold_checkpoint,
-            monitor_metrics=monitor_metrics,  # multi-metric: all must improve at once
-            monitor_modes=monitor_modes,
-            model_name=model_name,  # if special logic needed (gradient clipping for insightsleepnet)
-        )
+        # ---- 2) Train for num_epochs with early stopping (or, resuming, keep a fold trained before)
+        done_path = fold_checkpoint + ".done" if (resume and fold_checkpoint) else None
+        if done_path and os.path.exists(done_path) and os.path.exists(fold_checkpoint):
+            print(f"Fold {fold_idx} trained before: keeping {fold_checkpoint}")
+            set_rng_state(torch.load(done_path, weights_only=False)["rng"])
+            best_ckpt_path = fold_checkpoint
+        else:
+            best_ckpt_path, training_logs = run_training_epochs(
+                model=model,
+                train_dataloader=train_dl,
+                val_dataloader=val_dl,
+                loss_fn=fold_loss,
+                optimizer=optimizer,
+                device=device,
+                num_epochs=num_epochs,
+                patience=patience,
+                checkpoint_path=fold_checkpoint,
+                monitor_metrics=monitor_metrics,  # multi-metric: all must improve at once
+                monitor_modes=monitor_modes,
+                model_name=model_name,  # if special logic needed (gradient clipping for insightsleepnet)
+            )
+            if done_path and best_ckpt_path and os.path.exists(best_ckpt_path):
+                torch.save(dict(rng=rng_state()), done_path + ".tmp")
+                os.replace(done_path + ".tmp", done_path)
 
         # ---- 3) Reload best checkpoint
         if best_ckpt_path and os.path.exists(best_ckpt_path):

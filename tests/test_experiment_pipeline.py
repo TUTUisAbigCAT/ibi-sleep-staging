@@ -333,3 +333,53 @@ def test_run_folds_generated_weight_and_finetune(experiment):
     assert "diff_vs_real_mean" in summary["aug_gen_all_ft"]["kappa"]
     with pytest.raises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
         run_folds.main(common + ["--arms", "aug_gen_all", "--generated-weight", "-1"])
+
+
+
+def test_engine_resumes_at_first_unfinished_fold(experiment):
+    """A run stopped during fold 2 and started again keeps fold 1 and trains fold 2 exactly as without the stop."""
+    import shutil
+    import torch
+    import run_folds
+
+    folder, _ = experiment
+    config, data_setup, engine = run_folds.import_modeling()
+    folds = json.loads((folder / "folds.json").read_text())["folds"]
+    loaders = [tuple(run_folds.loader(data_setup, folder / "sets" / "real" / f"fold{f['fold']}", f[part], 2,
+                                      part == "train", 0) for part in ("train", "val", "test")) for f in folds]
+    params = dict(config.WatchSleepNetConfig.to_dict(), **TINY["watchsleepnet"])
+
+    def train(out):
+        out.mkdir(exist_ok=True)
+        run_folds.set_seed(0)
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            engine.train_cross_validate(model_name="watchsleepnet", model_params=params, dataloader_folds=loaders,
+                                        learning_rate=1e-3, weight_decay=0.0, num_epochs=2, patience=2,
+                                        loss_fn=torch.nn.CrossEntropyLoss(ignore_index=-1),
+                                        device=torch.device("cpu"), checkpoint_path=str(out / "m.pt"),
+                                        monitor_metrics=("val_kappa",), monitor_modes=("max",), resume=True)
+        return log.getvalue()
+
+    whole, stopped = folder / "resume_whole", folder / "resume_stopped"
+    assert "trained before" not in train(whole)
+    assert sorted(p.name for p in whole.glob("*.done")) == ["m_fold1.pt.done", "m_fold2.pt.done"]
+    stopped.mkdir()
+    for name in ("m_fold1.pt", "m_fold1.pt.done"):
+        shutil.copy(whole / name, stopped / name)
+    shutil.copy(whole / "m_fold1.pt", stopped / "m_fold2.pt")            # fold 2 stopped half way: no .done
+    fold1 = (stopped / "m_fold1.pt").read_bytes()
+    log = train(stopped)
+    assert "Fold 1 trained before" in log and "Fold 2 trained before" not in log
+    assert (stopped / "m_fold1.pt").read_bytes() == fold1                # fold 1 not trained again
+    a = torch.load(whole / "m_fold2.pt")
+    b = torch.load(stopped / "m_fold2.pt")
+    assert all(torch.equal(a[k], b[k]) for k in a)                       # fold 2 as in the uninterrupted run
+
+    lost = folder / "resume_no_state"                                    # without the saved state it would differ
+    lost.mkdir()
+    shutil.copy(whole / "m_fold1.pt", lost / "m_fold1.pt")
+    torch.save(dict(rng=engine.rng_state()), lost / "m_fold1.pt.done")   # some other state
+    train(lost)
+    c = torch.load(lost / "m_fold2.pt")
+    assert not all(torch.equal(a[k], c[k]) for k in a)

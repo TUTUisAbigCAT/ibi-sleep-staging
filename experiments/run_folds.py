@@ -26,7 +26,10 @@ Output: RESULTS/<run>/<arm>/seed<s>/ (checkpoints, results.json, per_fold.csv, p
 over all finished runs, RESULTS/<run>/summary.csv and summary.json: mean and SD over seeds of the pooled
 metrics and the difference to the "real" arm per seed (same seeds, same folds, same weighting). <run> is the
 model, then _cw-<scheme> with class weights and _sel-kappa with --select kappa (so runs with different settings
-never mix). A finished run is not repeated. --check loads one batch of every loader of the first arm and runs the model on it (no training).
+never mix). A finished run is not repeated, and a run stopped part way (e.g. at a debugjob's time limit) goes on
+from its first unfinished fold when started again with the same command: each fold that finished training leaves
+<model>_fold<k>.pt.done next to its checkpoint, with the random-number state, so the rest runs as it would have
+without the stop (up to GPU nondeterminism). --check loads one batch of every loader of the first arm and runs the model on it (no training).
 
 Two ways to use the generated nights of an augmentation arm differently (the result folder gets the arm's name
 plus a tag, so these runs sit next to the plain ones and are compared with "real" in the same summary):
@@ -246,7 +249,7 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
                                     num_epochs=args.epochs or model_params.get("NUM_EPOCHS", 100),
                                     patience=args.patience or model_params.get("PATIENCE", 10), device=device,
                                     monitor_metrics=SELECTION[args.select][0], monitor_modes=SELECTION[args.select][1],
-                                    checkpoint_path=checkpoint, freeze_layers=False)
+                                    checkpoint_path=checkpoint, freeze_layers=False, resume=True)
     finetuned = (finetune_real(arm, seed, folds, folders, loaders, loss_fn, args, modules, model_params, batch, output,
                                checkpoint, lr, wd, quiet) if args.finetune_real else {})
     per_fold, per_participant, pooled_true, pooled_pred = [], [], [], []
