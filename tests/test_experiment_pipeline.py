@@ -383,3 +383,39 @@ def test_engine_resumes_at_first_unfinished_fold(experiment):
     train(lost)
     c = torch.load(lost / "m_fold2.pt")
     assert not all(torch.equal(a[k], c[k]) for k in a)
+
+
+def test_confusion_by_ahi(experiment, tmp_path):
+    """Checkpoints predict the test nights again: same pooled confusion as results.json, split by AHI group."""
+    import confusion_by_ahi
+    import run_folds
+    from sklearn.metrics import cohen_kappa_score, f1_score
+
+    folder, _ = experiment
+    out = tmp_path / "results"
+    with contextlib.redirect_stdout(io.StringIO()):
+        run_folds.main(["--model", "watchsleepnet", "--folds", str(folder / "folds.json"), "--sets", str(folder / "sets"),
+                        "--output-dir", str(out), "--num-workers", "0", "--device", "cpu", "--batch-size", "2",
+                        "--model-params", json.dumps(TINY["watchsleepnet"]), "--seeds", "0", "1", "--epochs", "1",
+                        "--patience", "1", "--quiet", "--arms", "real", "gen_Deep-REM"])
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        report = confusion_by_ahi.main(["--run", str(out / "watchsleepnet"), "--folds", str(folder / "folds.json"),
+                                        "--real", str(folder / "real"), "--arms", "real", "gen_Deep-REM",
+                                        "--device", "cpu", "--output", str(tmp_path / "by_ahi.json")])
+    text = log.getvalue()
+    assert text.count("matches results.json: yes") == 4 and "NO" not in text
+    assert "minus real: kappa" in text
+    # AHI 5 k for S00(k+1): Normal S001, Mild S002-S003, Moderate S004-S006, Severe S007-S012
+    assert {g: r["participants"] for g, r in report["real"].items()} == dict(Normal=1, Mild=2, Moderate=3, Severe=6)
+    for arm in report:
+        result = json.loads((out / "watchsleepnet" / arm / "seed0" / "results.json").read_text())
+        total = np.sum([r["per_seed"]["0"]["confusion"] for r in report[arm].values()], axis=0)
+        assert total.tolist() == result["pooled"]["confusion"]
+    c = np.asarray(report["real"]["Severe"]["per_seed"]["1"]["confusion"])
+    true = np.repeat(np.arange(4), c.sum(1))
+    pred = np.concatenate([np.repeat(np.arange(4), row) for row in c])
+    assert report["real"]["Severe"]["per_seed"]["1"]["kappa"] == pytest.approx(cohen_kappa_score(true, pred, labels=range(4)))
+    assert report["real"]["Severe"]["per_seed"]["1"]["macro_f1"] == pytest.approx(
+        f1_score(true, pred, labels=range(4), average="macro", zero_division=0))
+    assert json.loads((tmp_path / "by_ahi.json").read_text())["arms"]["real"]["Mild"]["participants"] == 2
