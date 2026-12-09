@@ -114,3 +114,64 @@ def test_compare_arms(tmp_path):
     assert out["folds"]["real"][1] == pytest.approx(np.mean(kappas["real"]) + 0.1)
     assert out["classes"]["real"]["recall"][0] == pytest.approx(150 / 180)
     assert "+0.007 2/3" in printed.getvalue()
+
+
+def test_export_stage_examples(tmp_path):
+    """Typical stable, fully valid epochs per stage; the CSV redraws the step signal exactly."""
+    import csv as csv_module
+    import export_stage_examples as ex
+
+    rng = np.random.default_rng(3)
+    level = {0: 0.80, 1: 0.90, 2: 0.95, 3: 1.05, 4: 0.85}
+
+    def make(path, codes, gap=None):
+        data = []
+        for k, code in enumerate(codes):
+            beats, t = [], 0.0
+            while t < 30.0:
+                b = level[code] + 0.02 * rng.standard_normal()
+                beats.append(b)
+                t += b
+            window = np.repeat(beats, [max(1, round(b * 25)) for b in beats])[:750]
+            window = np.pad(window, (0, 750 - len(window)), mode="edge")
+            if gap == k:
+                window[100:200] = 0.0
+            data.append(window)
+        np.savez_compressed(path, data=np.concatenate(data).astype(np.float32)[:, None],
+                            stages=np.repeat(np.asarray(codes), 750), fs=np.array(25))
+
+    real = tmp_path / "real"
+    real.mkdir()
+    long_run = [0] * 7 + [2] * 9 + [3] * 7 + [4] * 7 + [1] * 3
+    make(real / "S001.npz", long_run)
+    make(real / "S002.npz", [0] * 6 + [2] * 5 + [3] * 5 + [4] * 5, gap=2)   # S002: W at epoch 2 invalid
+    make(real / "S003.npz", [0] * 5 + [2] * 5 + [4] * 5)                    # no Deep: left out
+    make(real / "S001__copy.npz", long_run)                                 # generated copies are skipped
+    out = tmp_path / "examples.csv"
+    with contextlib.redirect_stdout(io.StringIO()) as log:
+        result = ex.main(["--real", str(real), "--output", str(out)])
+    assert result["participant"] == "S001" and result["participants"] == 2
+    text = log.getvalue()
+    lines = {}
+    for l in text.splitlines():                                            # the first table: all participants
+        if l.split() and l.split()[0] in ("W", "Light", "Deep", "REM"):
+            lines.setdefault(l.split()[0], l.split())
+    assert float(lines["W"][1]) < 0 < float(lines["Deep"][1])              # W shortest IBI, Deep longest
+
+    cands = ex.candidates(np.load(real / "S002.npz")["data"].reshape(-1), np.load(real / "S002.npz")["stages"], 2)
+    assert [k for k, _ in cands[0]] == [3]                                  # stable W: 2 (invalid) and 3
+    assert [k for k, _ in cands[2]] == [8]                                  # only the middle of a 5-epoch run
+
+    rows = list(csv_module.DictReader(out.open()))
+    assert {r["stage"] for r in rows} == {"W", "Light", "Deep", "REM"}
+    z = np.load(real / "S001.npz")
+    for stage in ("W", "Deep"):
+        part = [r for r in rows if r["stage"] == stage]
+        epoch = int(part[0]["epoch"])
+        window = z["data"].reshape(-1)[epoch * 750:(epoch + 1) * 750] * 1000
+        times = [round(float(r["t_s"]) * 25) for r in part]
+        redrawn = np.repeat([float(r["ibi_ms"]) for r in part[:-1]], np.diff(times))
+        assert np.allclose(redrawn, window, atol=0.06)
+        assert times[-1] == 750
+    with pytest.raises(SystemExit):
+        ex.main(["--real", str(real), "--output", str(out)])                # never overwritten
