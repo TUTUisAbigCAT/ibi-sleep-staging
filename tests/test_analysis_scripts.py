@@ -158,8 +158,14 @@ def test_export_stage_examples(tmp_path):
             lines.setdefault(l.split()[0], l.split())
     assert float(lines["W"][1]) < 0 < float(lines["Deep"][1])              # W shortest IBI, Deep longest
 
-    cands = ex.candidates(np.load(real / "S002.npz")["data"].reshape(-1), np.load(real / "S002.npz")["stages"], 2)
-    assert [k for k, _ in cands[0]] == [3]                                  # stable W: 2 (invalid) and 3
+    z2 = np.load(real / "S002.npz")
+    counts = {}
+    cands = ex.candidates(z2["data"].reshape(-1), z2["stages"], 2, 0.9, counts)
+    assert [k for k, _ in cands[0]] == [3]                                  # stable W: 2 (13 % invalid) and 3
+    assert counts[0] == [6, 2, 1, 1]                                        # epochs, stable, valid, fully valid
+    loose = ex.candidates(z2["data"].reshape(-1), z2["stages"], 2, 0.8)
+    assert [k for k, _ in loose[0]] == [2, 3]                               # 87 % valid passes 0.8
+    assert "N3" in text and "+fully_valid" in text
     assert [k for k, _ in cands[2]] == [8]                                  # only the middle of a 5-epoch run
 
     rows = list(csv_module.DictReader(out.open()))
@@ -175,3 +181,12 @@ def test_export_stage_examples(tmp_path):
         assert times[-1] == 750
     with pytest.raises(SystemExit):
         ex.main(["--real", str(real), "--output", str(out)])                # never overwritten
+
+
+def test_stage_example_features_skip_gaps():
+    import export_stage_examples as ex
+
+    w = np.repeat([0.9, 1.0, 0.0, 1.1, 0.95], 150).astype(float)      # a gap between the 2nd and 3rd beat
+    f = ex.features(w)
+    assert f["mean"] == pytest.approx(987.5)                            # valid samples only
+    assert f["rmssd"] == pytest.approx(np.sqrt((100 ** 2 + 150 ** 2) / 2))  # no difference across the gap
