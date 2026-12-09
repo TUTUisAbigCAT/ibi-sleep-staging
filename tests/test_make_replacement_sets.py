@@ -186,6 +186,36 @@ class ReplacementSetsTest(unittest.TestCase):
             make_replacement_sets.main(args[:-1] + [str(self.folder / "ctx2"), "--arms", "aug:gen:all",
                                                     "--suffix", "c-x"])
 
+    def test_export_replaced_epochs(self):
+        import export_replaced_epochs
+        import make_replacement_sets
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            for out, suffix in (("sel_a", None), ("sel_b", "again")):
+                make_replacement_sets.main(["--folds", str(self.folds), "--real", str(self.real),
+                                            "--generated", str(self.folder / "gen_fold{fold}"),
+                                            "--output-dir", str(self.folder / out), "--arms", "gen:random0.2",
+                                            "gen:REM"] + (["--suffix", suffix] if suffix else []))
+            pattern = str(self.folder / "rows" / "random_fold{fold}.json")
+            export_replaced_epochs.main(["--folds", str(self.folds), "--arm", str(self.folder / "sel_a" / "gen_random20"),
+                                         "--output", pattern])
+            same = export_replaced_epochs.main(["--folds", str(self.folds), "--arm", str(self.folder / "sel_a" / "gen_random20"),
+                                                "--check-against", str(self.folder / "sel_b" / "gen_random20_again")])
+            other = export_replaced_epochs.main(["--folds", str(self.folds), "--arm", str(self.folder / "sel_a" / "gen_random20"),
+                                                 "--check-against", str(self.folder / "sel_a" / "gen_REM")])
+        rows = json.loads((self.folder / "rows" / "random_fold0.json").read_text())
+        self.assertEqual(sorted(rows), sorted(self.sids[:6]))                 # the training participants
+        for sid, r in rows.items():
+            with np.load(self.folder / "sel_a" / "gen_random20" / "fold0" / f"{sid}.npz") as z:
+                n = z["data"].size // 750
+                self.assertEqual(len(r), int(round(0.2 * n)))
+                np.testing.assert_array_equal(np.flatnonzero(z["replaced"].reshape(-1, 750)[:, 0]), r)
+        self.assertTrue(same)                                                  # same seed: same rows
+        self.assertFalse(other)
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):     # never overwritten
+            export_replaced_epochs.main(["--folds", str(self.folds), "--arm", str(self.folder / "sel_a" / "gen_random20"),
+                                         "--output", pattern])
+
     def test_mismatched_nights_are_refused(self):
         rng = np.random.default_rng(1)
         np.savez_compressed(self.folder / "gen_fold0" / "S001.npz", **night(np.zeros(40, int), 10.0, rng))
