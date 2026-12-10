@@ -87,6 +87,7 @@ def test_drift_by_hour(nights):
     offsets = [h["abs_offset_ms"] for h in hours]
     assert offsets == sorted(offsets) and offsets[-1] > 60 and offsets[0] < 10   # drift shows up
     assert all(abs(h["sd_ratio"] - 0.5) < 0.01 for h in hours)
+    assert all(abs(h["rmssd_ratio"] - 0.5) < 0.05 for h in hours)         # half the beat-to-beat variation too
     with pytest.raises(SystemExit):
         ibi_drift.main(["--folds", str(folds), "--real", str(folder / "real"), "--generated", "bad"])
 
