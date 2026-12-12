@@ -52,6 +52,62 @@ class ReplacementSetsTest(unittest.TestCase):
                                                "--generated", str(self.folder / "gen_fold{fold}"),
                                                "--output-dir", str(self.folder / out), "--arms", *arms])
 
+    def write_stretched(self, folder, bad=None):
+        """Generated nights that do not follow the real ones: other length, other stage labels."""
+        rng = np.random.default_rng(5)
+        folder.mkdir()
+        self.stretched = {}
+        for k, sid in enumerate(self.sids):
+            stages = np.repeat(self.stages[sid], 2)[: 40 + 3 * k]                # stretched: longer, other labels
+            if sid == bad:
+                stages = stages.copy()
+                stages[0] = 7
+            self.stretched[sid] = stages
+            np.savez_compressed(folder / f"{sid}.npz", **night(stages, 20.0, rng))
+
+    def test_aug_night_adds_the_generated_night_as_it_is(self):
+        import make_replacement_sets
+
+        self.write_stretched(self.folder / "stretch_fold0")
+        args = ["--folds", str(self.folds), "--real", str(self.real), "--generated",
+                str(self.folder / "stretch_fold{fold}"), "--output-dir", str(self.folder / "aug")]
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            names = make_replacement_sets.main(args + ["--arms", "aug:night", "--suffix", "stretch"])
+        self.assertEqual(names, ["aug_night_stretch"])
+        self.assertIn("epochs added", log.getvalue())
+        folder = self.folder / "aug" / "aug_night_stretch" / "fold0"
+        for sid in self.sids[:6]:
+            self.assertTrue((folder / f"{sid}.npz").is_symlink())               # the real night stays
+            copy = np.load(folder / f"{sid}__copy.npz")
+            source = np.load(self.folder / "stretch_fold0" / f"{sid}.npz")
+            np.testing.assert_array_equal(copy["data"], source["data"])
+            np.testing.assert_array_equal(copy["stages"], np.repeat(self.stretched[sid], EPOCH))  # its own labels
+            self.assertEqual(str(copy["replacement"]), "aug_night_stretch")
+        for sid in self.sids[6:]:                                                # validation and test: real only
+            self.assertTrue((folder / f"{sid}.npz").is_symlink())
+            self.assertFalse((folder / f"{sid}__copy.npz").exists())
+        manifest = json.loads((folder / "manifest.json").read_text())
+        self.assertEqual(manifest["replaced"]["S002"]["epochs"], self.stretched["S002"].size)
+        self.assertEqual(sum(manifest["replaced"]["S002"]["by_stage"].values()), self.stretched["S002"].size)
+        self.assertEqual(len(manifest["copies"]), 6)
+
+        with self.assertRaises(SystemExit):                                     # only as augmentation
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_replacement_sets.main(args[:-1] + [str(self.folder / "aug2"), "--arms", "night"])
+        with self.assertRaises(ValueError):                                     # gen arms need the same epochs
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_replacement_sets.main(args[:-1] + [str(self.folder / "aug3"), "--arms", "aug:gen:all"])
+
+    def test_aug_night_refuses_unknown_stage_codes(self):
+        import make_replacement_sets
+
+        self.write_stretched(self.folder / "bad_fold0", bad="S003")
+        with self.assertRaises(ValueError):
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_replacement_sets.main(["--folds", str(self.folds), "--real", str(self.real), "--generated",
+                                            str(self.folder / "bad_fold{fold}"), "--output-dir",
+                                            str(self.folder / "bad"), "--arms", "aug:night"])
+
     def test_arms(self):
         names = self.run_script("real", "gen:REM", "gen:Deep,REM", "gen:random0.2", "shuffled:random0.2",
                                 "shuffled:REM")

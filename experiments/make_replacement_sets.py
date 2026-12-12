@@ -33,6 +33,11 @@ Arms (the label never changes, only the 30-s IBI window):
                        (<SID>__copy.npz, <SID>__copy2.npz, ...): aug2x:gen:all with two --generated folders
                        (two nights generated with different seeds) triples the training set, folder
                        aug2x_gen_all. The k folders must differ: the same night twice adds no new data.
+  aug:night            the generated night added as it is, as <SID>__copy.npz: for generated nights that do not
+                       follow the real night epoch by epoch (scripts/generate_stretched_nights.py: stretched or
+                       shortened stage bouts, so another length and other stage labels). Its own stages are the
+                       labels. Only as augmentation (aug:, aug<s>:, aug<k>x:); folder aug_night (with --suffix
+                       stretch: aug_night_stretch). The manifest counts the copy's epochs as "added".
 --generated takes one folder pattern, or several (the first one serves every other arm).
 Random epochs are drawn per (fold, participant) from --seed, so gen:random and shuffled:random swap the
 same epochs. A replaced NPZ keeps every key and adds `replaced` (1 per replaced 25 Hz sample) and
@@ -100,11 +105,13 @@ def parse_arm(spec):
             raise ValueError(f"arm {spec!r}: the augmented share must be in (0, 1] and copies >= 1")
         name, source, stages, fraction, inner_aug = parse_arm(rest)
         if inner_aug or source == "shuffled":
-            raise ValueError(f"arm {spec!r}: augmentation takes real or a gen: arm")
+            raise ValueError(f"arm {spec!r}: augmentation takes real, night or a gen: arm")
         prefix = f"aug{copies}x" if copies > 1 else ("aug" if share == 1 else f"aug{round(share * 100):g}")
         return f"{prefix}_{name}", source, stages, fraction, Augment(share, copies)
     if spec == "real":
         return "real", None, None, None, 0.0
+    if spec == "night":
+        return "night", "night", None, None, 0.0
     source, _, what = spec.partition(":")
     if source not in ("gen", "shuffled") or not what:
         raise ValueError(f"arm {spec!r}: use real, gen:<stages|random<f>> or shuffled:<stages|random<f>>")
@@ -146,6 +153,16 @@ def load(path):
         return {k: z[k] for k in z.files}
 
 
+def check_whole_night(night, sid):
+    """A night file usable on its own: whole 30-s epochs and one stage label per sample."""
+    data = np.asarray(night["data"]).reshape(-1)
+    stages = np.asarray(night["stages"]).reshape(-1)
+    if data.size == 0 or data.size % EPOCH or stages.size != data.size:
+        raise ValueError(f"{sid}: generated night is not whole 30-s epochs with one stage per sample")
+    if not np.isin(np.unique(stages), list(STAGE_CODES.values())).all():
+        raise ValueError(f"{sid}: generated night has stage codes outside {sorted(STAGE_CODES.values())}")
+
+
 def check_same_night(real, generated, sid):
     for key in ("stages", "epoch_index"):
         if key in real and key in generated and not np.array_equal(real[key], generated[key]):
@@ -173,10 +190,11 @@ def build_fold(fold, arms, real_dir, generated_dirs, output, seed):
     real = {s: load(real_dir / f"{s}.npz") for s in fold["train"]}
     stages = {s: epoch_stages(real[s]) for s in fold["train"]}
     generated = {}
-    if any(source == "gen" for _, source, _, _, _ in arms):
-        needed = max(getattr(a[4], "copies", 1) for a in arms if a[1] == "gen")
+    if any(source in ("gen", "night") for _, source, _, _, _ in arms):
+        needed = max(getattr(a[4], "copies", 1) for a in arms if a[1] in ("gen", "night"))
         if needed > len(generated_dirs):
             raise SystemExit(f"{needed} copies need {needed} --generated folders, got {len(generated_dirs)}")
+        aligned = any(source == "gen" for _, source, _, _, _ in arms)
         for j, generated_dir in enumerate(generated_dirs[:needed]):
             lost = [s for s in fold["train"] if not (generated_dir / f"{s}.npz").is_file()]
             if lost:
@@ -184,7 +202,10 @@ def build_fold(fold, arms, real_dir, generated_dirs, output, seed):
             generated[j] = {}
             for s in fold["train"]:
                 generated[j][s] = load(generated_dir / f"{s}.npz")
-                check_same_night(real[s], generated[j][s], s)
+                if aligned:
+                    check_same_night(real[s], generated[j][s], s)
+                else:
+                    check_whole_night(generated[j][s], s)
     pool = {}                                     # stage code -> list of (sid, epoch) of real training windows
     for s in fold["train"]:
         for e, code in enumerate(stages[s]):
@@ -213,6 +234,17 @@ def build_fold(fold, arms, real_dir, generated_dirs, output, seed):
                 if source is None:
                     link(real_dir / f"{s}.npz", target)
                     continue
+                if source == "night":                                   # the generated night as it is
+                    night = dict(generated[j][s], replacement=np.array(name))
+                    np.savez_compressed(target, **night)
+                    copy_stages = epoch_stages(night)
+                    if j == 0:
+                        manifest["replaced"][s] = dict(epochs=0, of=int(stages[s].size), by_stage={})
+                    entry = manifest["replaced"][s]
+                    entry["epochs"] += int(copy_stages.size)
+                    for n, c in STAGE_CODES.items():
+                        entry["by_stage"][n] = entry["by_stage"].get(n, 0) + int((copy_stages == c).sum())
+                    continue
                 epochs = write_night(real, generated.get(j), pool, stages, s, wanted, fraction, seed, fold, source,
                                      name, target)
                 if j == 0:
@@ -225,7 +257,8 @@ def build_fold(fold, arms, real_dir, generated_dirs, output, seed):
         if augment:
             manifest["copies"] = [copy_name(s, j) for s in fold["train"] if s in copied for j in range(copies)]
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
-        print(f"  {name:22s} fold {fold['fold']}: {total} epochs replaced "
+        verb = "added" if source == "night" else "replaced"
+        print(f"  {name:22s} fold {fold['fold']}: {total} epochs {verb} "
               f"({manifest['replaced_share_of_training_epochs']:.1%} of the training epochs)"
               + (f", {len(manifest['copies'])} copies added to {len(fold['train'])} real training nights"
                  if augment else ""))
@@ -263,7 +296,10 @@ def main(argv=None):
         arms = [(f"{a[0]}_{args.suffix}",) + tuple(a[1:]) for a in arms]
     for name, source, _, _, aug in arms:
         k = getattr(aug, "copies", 1)
-        if source == "gen" and k > 1 and len(set(args.generated[:k])) < k:
+        if source == "night" and not aug:
+            raise SystemExit(f"{name}: a generated night that does not follow the real one is only for augmentation "
+                             f"(aug:night)")
+        if source in ("gen", "night") and k > 1 and len(set(args.generated[:k])) < k:
             raise SystemExit(f"{name}: needs {k} different --generated folders (the same night twice adds no data)")
     names = [a[0] for a in arms]
     if len(set(names)) != len(names):
