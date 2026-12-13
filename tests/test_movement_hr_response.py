@@ -59,3 +59,29 @@ def test_real_response_is_found_and_generated_has_none(tmp_path):
     assert abs(control["at"][5]) < 5
     assert out["summary"]["real_sleep"]["participants"] == 3
     assert (tmp_path / "plot.png").stat().st_size > 0 and (tmp_path / "out.json").is_file()
+
+
+def test_compare_source_on_the_psg_clock_is_shifted(tmp_path):
+    rng = np.random.default_rng(1)
+    for sid in ("S001", "S002", "S003"):
+        write_files(tmp_path, sid, rng)
+    extraction = tmp_path / "extraction"
+    extraction.mkdir()
+    for sid in ("S001", "S002"):                                        # S003 has no ECG file
+        per_second = 1.0 + rng.normal(0, 0.01, N_EPOCHS * 30)
+        for t in BURSTS:
+            per_second[t - 2:t + 8] -= DIP_S                            # the PSG clock runs 2 s ahead of the E4's
+        np.savez_compressed(extraction / f"{sid}.npz", ibi_ecg=np.repeat(per_second, 25).reshape(N_EPOCHS, 750),
+                            epoch_index=np.arange(START, START + N_EPOCHS),
+                            report=np.array(json.dumps(dict(alignment=dict(lag_median_s=2.3)))))
+    (tmp_path / "folds.json").write_text(json.dumps(dict(folds=[dict(fold=1)])))
+    acc_inputs._CACHE.clear()
+    with contextlib.redirect_stdout(io.StringIO()):
+        out = mhr.main(["--folds", str(tmp_path / "folds.json"), "--real", str(tmp_path / "real"),
+                        "--acc", str(tmp_path / "acc"), "--generated", str(tmp_path / "gen_fold{fold}"),
+                        "--compare", f"ecg={extraction}:ibi_ecg", "--plot", str(tmp_path / "plot.png")])
+    ecg, real = out["summary"]["ecg"], out["summary"]["real"]
+    assert out["clock_shifts_s"] == {"ecg": [2, 2]}
+    assert ecg["participants"] == 2 and -90 < ecg["peak_ms"] < -70
+    assert abs(ecg["at"][5] - real["at"][5]) < 10 and abs(ecg["at"][-10]) < 5   # lined up with the real night
+    assert out["summary"]["ecg_sleep"]["participants"] == 2

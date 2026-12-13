@@ -2,6 +2,7 @@ r"""Does the heart react to wrist movement, in real and in generated nights? Mov
 
   python experiments/movement_hr_response.py --folds FOLDS/folds.json --real REAL --acc ACC \
       --generated ".../ppg50n1n2_fold{fold}_best/ibi_elgendi_local_fix/night_npz" \
+      [--compare ecg=EXTRACTION:ibi_ecg ppg=EXTRACTION:ibi_ppg] \
       [--onset-mg 40] [--quiet-mg 10] [--quiet-s 30] [--window-s 60] [--plot movement_hr.png] [--output out.json]
 
 The question behind it: would ACC as a generator condition add something? Only if real IBI follows movement in a
@@ -20,7 +21,13 @@ by epoch_index, so the same seconds of the same night).
 Per onset: IBI(t) - mean IBI over [-30, -5] s before it, in ms (negative = faster heart). Averaged per
 participant, then over participants (mean +- SEM). Reported per source (real, generated, control) for all onsets
 and for sleep onsets: the curve at a few lags, its minimum over 0..20 s (the heart-rate peak) and the share of
-real seconds with a valid IBI (movement artefacts lose beats). Reads only.
+real seconds with a valid IBI (movement artefacts lose beats).
+
+--compare NAME=FOLDER[:KEY] adds IBI sources on the same onsets: <SID>.npz files with epoch_index and a 25 Hz IBI
+array KEY ([n, 750] per epoch, default data), e.g. the PSG ECG of extract_ppg.py (ibi_ecg), which wrist movement
+cannot disturb. ECG runs on the PSG clock, the ACC on the E4 clock: a key with "ecg" is shifted by the night's
+median PPG-minus-ECG lag (report alignment.lag_median_s) less 0.25 s of pulse transit, to whole seconds.
+Reads only.
 """
 from __future__ import annotations
 
@@ -49,6 +56,8 @@ def parse_args(argv=None):
     parser.add_argument("--real", type=Path, required=True, help="folder of real night NPZ files")
     parser.add_argument("--acc", type=Path, required=True, help="folder of extract_acc.py files")
     parser.add_argument("--generated", required=True, help="folder pattern of generated nights with {fold}")
+    parser.add_argument("--compare", nargs="*", default=[], metavar="NAME=FOLDER[:KEY]",
+                        help="more IBI sources on the same onsets, e.g. ecg=EXTRACTION:ibi_ecg")
     parser.add_argument("--onset-mg", type=float, default=40.0)
     parser.add_argument("--quiet-mg", type=float, default=10.0)
     parser.add_argument("--quiet-s", type=int, default=30)
@@ -61,7 +70,45 @@ def parse_args(argv=None):
         parser.error("--generated needs {fold}")
     if args.window_s < -BASELINE[0] or args.window_s < max(LAGS):
         parser.error(f"--window-s must be at least {max(-BASELINE[0], max(LAGS))}")
+    args.sources = []
+    for spec in args.compare:
+        name, sep, rest = spec.partition("=")
+        folder, _, key = rest.partition(":")
+        if not sep or not name or not folder or name in ("real", "generated", "control") or "_" in name:
+            parser.error(f"--compare {spec!r}: give NAME=FOLDER[:KEY], NAME without _ and not real/generated/control")
+        args.sources.append((name, Path(folder).expanduser(), key or "data"))
     return args
+
+
+PULSE_TRANSIT_S = 0.25
+
+
+def source_seconds(path, key):
+    """epoch_index [n] and IBI per second [n, 30] (s) of array KEY, and the whole-second shift onto the E4 clock."""
+    with np.load(path, allow_pickle=True) as z:
+        data = np.asarray(z[key], dtype=np.float64).reshape(-1)
+        index = np.asarray(z["epoch_index"], dtype=np.int64)
+        shift = 0
+        if "ecg" in key and "report" in z.files:
+            lag = json.loads(str(z["report"])).get("alignment", {}).get("lag_median_s")
+            shift = 0 if lag is None else int(round(lag - PULSE_TRANSIT_S))
+    n = min(index.size, data.size // EPOCH)
+    ibi = data[: n * EPOCH].reshape(n, SECONDS, FS)
+    valid = np.isfinite(ibi) & (ibi > 0)
+    count = valid.sum(axis=2)
+    return index[:n], np.where(count > 0, np.where(valid, ibi, 0).sum(axis=2) / np.maximum(count, 1), np.nan), shift
+
+
+def shifted(x, s):
+    """x[t - s] (nan where outside): a source s seconds early on the PSG clock moved onto the E4 clock."""
+    out = np.full_like(x, np.nan)
+    if s > 0:
+        out[s:] = x[:-s]
+    elif s < 0:
+        out[:s] = x[-s:]
+    else:
+        out[:] = x
+    return out
 
 
 def night_seconds(path):
@@ -88,7 +135,7 @@ def on_grid(index, values, start, length):
     return out
 
 
-def participant_series(sid, real_path, gen_path, acc_dir):
+def participant_series(sid, real_path, gen_path, acc_dir, sources=()):
     index, stages, real = night_seconds(real_path)
     start, length = int(index.min()), int(index.max() - index.min() + 1)
     features, position = acc_inputs.participant(acc_dir, sid)
@@ -100,6 +147,13 @@ def participant_series(sid, real_path, gen_path, acc_dir):
     if gen_path is not None:
         g_index, _, gen = night_seconds(gen_path)
         series["generated"] = on_grid(g_index, gen, start, length)
+    series["shifts"] = {}
+    for name, folder, key in sources:
+        path = folder / f"{sid}.npz"
+        if path.is_file():
+            s_index, values, shift = source_seconds(path, key)
+            series[name] = shifted(on_grid(s_index, values, start, length), shift)
+            series["shifts"][name] = shift
     return series
 
 
@@ -174,14 +228,21 @@ def main(argv=None):
         raise SystemExit(f"no generated folder for {args.generated}")
     rng = np.random.default_rng(args.seed)
     w = args.window_s
-    groups = {key: [] for key in ("real", "generated", "control", "real_sleep", "generated_sleep", "control_sleep")}
+    names = ["real", "generated"] + [name for name, _, _ in args.sources] + ["control"]
+    for _, folder, _ in args.sources:
+        if not folder.is_dir():
+            raise SystemExit(f"--compare folder not found: {folder}")
+    groups = {key + suffix: [] for key in names for suffix in ("", "_sleep")}
+    shifts = {name: [] for name, _, _ in args.sources}
     valid_after = []
     counts = dict(participants=0, with_generated=0, onsets=0, sleep_onsets=0)
     activity_all = []
     for real_path in sorted(args.real.expanduser().glob("*.npz")):
         sid = acc_inputs.subject_of(real_path.stem)
         gen_path = next((d / real_path.name for d in gen_dirs if (d / real_path.name).is_file()), None)
-        series = participant_series(sid, real_path, gen_path, args.acc)
+        series = participant_series(sid, real_path, gen_path, args.acc, args.sources)
+        for name, shift in series["shifts"].items():
+            shifts[name].append(shift)
         activity_all.append(series["activity"][np.isfinite(series["activity"]) & (series["stage"] > 0)])
         onsets, sleep, control, sleep_control = find_onsets(series, args, rng)
         counts["participants"] += 1
@@ -195,9 +256,10 @@ def main(argv=None):
             groups["real" + suffix].append(np.nanmean(curves, axis=0) if np.isfinite(curves).any() else None)
             if suffix == "":
                 valid_after.append(valid.mean(axis=0))
-            if "generated" in series:
-                g, _ = locked(series["generated"], times, w)
-                groups["generated" + suffix].append(np.nanmean(g, axis=0) if np.isfinite(g).any() else None)
+            for name in ["generated"] + [n for n, _, _ in args.sources]:
+                if name in series:
+                    g, _ = locked(series[name], times, w)
+                    groups[name + suffix].append(np.nanmean(g, axis=0) if np.isfinite(g).any() else None)
             if len(ctrl):
                 c, _ = locked(series["real"], ctrl, w)
                 groups["control" + suffix].append(np.nanmean(c, axis=0) if np.isfinite(c).any() else None)
@@ -210,11 +272,15 @@ def main(argv=None):
     print(f"participants {counts['participants']} (generated night for {counts['with_generated']}), "
           f"onsets {counts['onsets']}, inside sleep {counts['sleep_onsets']}")
     print(f"activity during sleep (mg, per second) percentiles: {percentiles}")
+    for name, values in shifts.items():
+        v = np.array(values)
+        print(f"{name}: {v.size} participants, clock shift onto the E4 clock (s): "
+              + (f"median {np.median(v):+.0f}, range {v.min():+d}..{v.max():+d}, |shift| >= 2 s in {(abs(v) >= 2).sum()}"
+                 if v.size else "none"))
     print("IBI change from the [-30, -5] s baseline, ms (negative = faster heart); mean over participants")
     header = f"{'':18s} {'n':>4s} " + " ".join(f"{('t' + format(l, '+d')):>7s}" for l in LAGS) + \
         f" {'peak 0-20 s':>17s} {'mean 0-15':>9s}"
-    for title, keys in (("all onsets", ("real", "generated", "control")),
-                        ("inside sleep", ("real_sleep", "generated_sleep", "control_sleep"))):
+    for title, keys in (("all onsets", tuple(names)), ("inside sleep", tuple(n + "_sleep" for n in names))):
         print(f"\n== {title}\n{header}")
         for key in keys:
             s = summary[key]
@@ -238,10 +304,14 @@ def main(argv=None):
     if plt is not None:
         lag = np.arange(-w, w + 1)
         fig, axes = plt.subplots(1, 2, figsize=(11, 4), sharey=True)
-        for ax, (title, keys) in zip(axes, (("All movement onsets", ("real", "generated", "control")),
-                                            ("Onsets inside sleep", ("real_sleep", "generated_sleep",
-                                                                     "control_sleep")))):
-            for key, color in zip(keys, ("#1f5fa8", "#d95f02", "#8c8c8c")):
+        colors = dict(real="#1f5fa8", generated="#d95f02", control="#8c8c8c")
+        extra_colors = iter(("#1b9e77", "#7570b3", "#e7298a", "#66a61e"))
+        for name in names:
+            colors.setdefault(name, next(extra_colors, "#444444"))
+        for ax, (title, keys) in zip(axes, (("All movement onsets", tuple(names)),
+                                            ("Onsets inside sleep", tuple(n + "_sleep" for n in names)))):
+            for key in keys:
+                color = colors[key.replace("_sleep", "")]
                 s = summary[key]
                 if s is None:
                     continue
@@ -259,7 +329,8 @@ def main(argv=None):
         print(f"plot: {args.plot}")
 
     result = dict(settings=dict(onset_mg=args.onset_mg, quiet_mg=args.quiet_mg, quiet_s=args.quiet_s, window_s=w,
-                                generated=args.generated, seed=args.seed),
+                                generated=args.generated, seed=args.seed, compare=args.compare),
+                  clock_shifts_s=shifts,
                   counts=counts, sleep_activity_percentiles=percentiles,
                   valid_ibi_share=None if valid is None else valid.round(3).tolist(),
                   summary={k: None if s is None else dict(s, mean=np.round(s["mean"], 2).tolist(),
