@@ -31,6 +31,11 @@ from its first unfinished fold when started again with the same command: each fo
 <model>_fold<k>.pt.done next to its checkpoint, with the random-number state, so the rest runs as it would have
 without the stop (up to GPU nondeterminism). --check loads one batch of every loader of the first arm and runs the model on it (no training).
 
+Wrist acceleration as extra input (MambaSleepNet only): --inputs ibi+acc (IBI plus two ACC channels, activity and
+arm angle, see modeling/acc_inputs.py) or --inputs acc (the ACC channels alone), with --acc DIR the folder of
+dataset-generation-ppg50/scripts/extract_acc.py files. Every night (generated copies too) gets the ACC of its
+participant at its own epoch_index. The arm's result name gets _acc or _acconly, next to the IBI-only runs.
+
 Two ways to use the generated nights of an augmentation arm differently (the result folder gets the arm's name
 plus a tag, so these runs sit next to the plain ones and are compared with "real" in the same summary):
   --generated-weight W   every <SID>__copy* night counts W in the training loss (real nights 1): the mean over
@@ -57,6 +62,7 @@ import numpy as np
 TASK = "sleep_staging"
 DATASET = "dreamt_pibi"
 ROOT = Path(__file__).resolve().parents[1]
+CHANNELS = {"ibi": ("ibi",), "ibi+acc": ("ibi", "activity", "angle"), "acc": ("activity", "angle")}
 MODELS = dict(watchsleepnet="WatchSleepNetConfig", insightsleepnet="InsightSleepNetConfig",
               sleepconvnet="SleepConvNetConfig", sleepppgnet="SleepPPGNetConfig", mambasleepnet="MambaSleepNetConfig")
 
@@ -83,6 +89,9 @@ def parse_args(argv=None):
                         help="then fine-tune each fold on its real training nights only")
     parser.add_argument("--finetune-lr-scale", type=float, default=0.1,
                         help="fine-tuning learning rate = learning rate times this (default 0.1)")
+    parser.add_argument("--inputs", choices=["ibi", "ibi+acc", "acc"], default="ibi",
+                        help="model input channels (default ibi); ibi+acc and acc need --acc, MambaSleepNet only")
+    parser.add_argument("--acc", type=Path, default=None, help="folder of extract_acc.py files (<SID>.npz)")
     parser.add_argument("--model-params", default=None, help="JSON overriding model constructor fields (tests)")
     parser.add_argument("--device", default=None)
     parser.add_argument("--check", action="store_true")
@@ -115,9 +124,23 @@ SELECTION = {"kappa-and-loss": (("val_kappa", "val_loss"), ("max", "min")), "kap
 
 
 def arm_tag(args):
-    """What --generated-weight and --finetune-real add to an arm's result name."""
+    """What --generated-weight, --finetune-real and --inputs add to an arm's result name."""
     tag = f"_gw{args.generated_weight:g}" if args.generated_weight is not None else ""
-    return tag + ("_ft" if args.finetune_real else "")
+    tag += "_ft" if args.finetune_real else ""
+    return tag + INPUT_TAGS[getattr(args, "inputs", "ibi")]
+
+
+INPUT_TAGS = {"ibi": "", "ibi+acc": "_acc", "acc": "_acconly"}
+INPUTS = dict(inputs="ibi", acc_dir=None)       # what loader() feeds the model; set by main() or from results.json
+
+
+def use_inputs(spec):
+    """Set the input channels of every later loader() from a results.json settings["inputs"] (None: IBI only)."""
+    spec = spec or {}
+    INPUTS.update(inputs=spec.get("inputs", "ibi"), acc_dir=spec.get("acc_dir"))
+    if INPUTS["inputs"] != "ibi" and not INPUTS["acc_dir"]:
+        raise SystemExit(f"inputs {INPUTS['inputs']} need an ACC folder")
+    return dict(INPUTS)
 
 
 def run_name(args):
@@ -191,7 +214,8 @@ class NightWeights:
 def loader(data_setup, folder, sids, batch_size, shuffle, workers, generated_weight=None):
     from torch.utils.data import DataLoader
 
-    dataset = data_setup.SSDataset(dir=Path(folder), dataset=DATASET, file_list=[f"{s}.npz" for s in sids], task=TASK)
+    dataset = data_setup.SSDataset(dir=Path(folder), dataset=DATASET, file_list=[f"{s}.npz" for s in sids], task=TASK,
+                                   inputs=INPUTS["inputs"], acc_dir=INPUTS["acc_dir"])
     collate = data_setup.SSDataset.collate_fn
     if generated_weight is not None:
         dataset = NightWeights(dataset, [generated_weight if "__copy" in s else 1.0 for s in sids])
@@ -280,6 +304,7 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
                   class_weights=dict(scheme=args.class_weights, folds=weighting), selection=args.select,
                   generated_weight=args.generated_weight,
                   finetune_real=dict(lr_scale=args.finetune_lr_scale) if args.finetune_real else None,
+                  inputs=dict(INPUTS, channels=list(CHANNELS[INPUTS["inputs"]])),
                   epochs=args.epochs or model_params.get("NUM_EPOCHS"), patience=args.patience or model_params.get("PATIENCE"),
                   model={k: v for k, v in model_params.items() if isinstance(v, (int, float, str, bool))}))
     with (output / "per_fold.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -400,6 +425,14 @@ def main(argv=None):
         model_params["output_size"] = len(names)
     if args.model_params:
         model_params.update(json.loads(args.model_params))
+    if args.inputs != "ibi":
+        if args.model != "mambasleepnet":
+            raise SystemExit(f"--inputs {args.inputs}: only mambasleepnet takes several input channels")
+        if args.acc is None or not args.acc.expanduser().is_dir():
+            raise SystemExit(f"--inputs {args.inputs} needs --acc, the folder of extract_acc.py files")
+    use_inputs(dict(inputs=args.inputs, acc_dir=None if args.acc is None else str(args.acc.expanduser().resolve())))
+    if args.model == "mambasleepnet":
+        model_params["num_features"] = len(CHANNELS[args.inputs])
     if args.check:
         batch = args.batch_size or model_params.get("BATCH_SIZE", 16)
         for f in folds:

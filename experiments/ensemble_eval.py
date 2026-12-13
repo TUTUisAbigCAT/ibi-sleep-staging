@@ -189,8 +189,9 @@ def main(argv=None):
     for arm in args.arms:
         first = sorted((args.results / arm).glob("seed*/results.json"))
         params = dict(model_params)
-        if first:                                       # the scalar settings the arm was trained with
-            params.update(json.loads(first[0].read_text(encoding="utf-8"))["settings"].get("model", {}))
+        settings = json.loads(first[0].read_text(encoding="utf-8"))["settings"] if first else {}
+        params.update(settings.get("model", {}))        # the scalar settings the arm was trained with
+        rf.use_inputs(settings.get("inputs"))           # and its input channels (IBI, or IBI and ACC)
         res = evaluate_arm(arm, args, folds, modules, names, params, device)
         if res is not None:
             results.append(res)

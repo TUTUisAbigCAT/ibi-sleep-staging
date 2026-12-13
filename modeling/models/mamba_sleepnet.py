@@ -127,8 +127,12 @@ class MambaSleepNet(nn.Module):
         self.classifier = nn.Linear(hidden_dim, num_classes)
 
     def forward_features(self, x, lengths=None):
-        # x: [Batch, Seq, Samples] (如 4, 100, 750)
-        batch_size, max_seq, samples = x.shape
+        # x: [Batch, Seq, Samples] (如 4, 100, 750), or [Batch, Seq, Channels, Samples] with several input channels
+        if x.dim() == 4:
+            batch_size, max_seq, channels, samples = x.shape
+        else:
+            batch_size, max_seq, samples = x.shape
+            channels = 1
 
         # Step 1: CNN 提取每一个 30s 信号段的特征
         if lengths is None:
@@ -142,7 +146,7 @@ class MambaSleepNet(nn.Module):
         lengths = lengths.long()
         valid = torch.arange(max_seq, device=x.device)[None, :] < lengths[:, None]
         # Padding must not influence CNN BatchNorm or the backward Mamba scan.
-        valid_features = self.feature_extractor(x[valid].reshape(-1, 1, samples))
+        valid_features = self.feature_extractor(x[valid].reshape(-1, channels, samples))
         x_feat = valid_features.new_zeros(batch_size, max_seq, valid_features.size(-1))
         x_feat[valid] = valid_features
 

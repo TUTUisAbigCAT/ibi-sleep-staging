@@ -419,3 +419,53 @@ def test_confusion_by_ahi(experiment, tmp_path):
     assert report["real"]["Severe"]["per_seed"]["1"]["macro_f1"] == pytest.approx(
         f1_score(true, pred, labels=range(4), average="macro", zero_division=0))
     assert json.loads((tmp_path / "by_ahi.json").read_text())["arms"]["real"]["Mild"]["participants"] == 2
+
+
+def test_run_folds_with_acc_inputs(experiment):
+    import acc_inputs
+    import ensemble_eval
+    import run_folds
+
+    folder, _ = experiment
+    acc = folder / "acc"
+    acc.mkdir(exist_ok=True)
+    rng = np.random.default_rng(3)
+    for path in sorted((folder / "real").glob("*.npz")):
+        with np.load(path) as z:
+            index = z["epoch_index"]
+        grid = np.arange(int(index.max()) + 3)                         # the whole PSG grid around the night
+        xyz = np.zeros((grid.size, 750, 3), np.float32)
+        xyz[..., 2] = 1.0
+        xyz += rng.normal(0, 0.05, xyz.shape).astype(np.float32)
+        np.savez_compressed(acc / path.name, acc_xyz=xyz, epoch_index=grid)
+    acc_inputs._CACHE.clear()
+    out = folder / "results_acc"
+    common = ["--model", "mambasleepnet", "--folds", str(folder / "folds.json"), "--sets", str(folder / "sets"),
+              "--output-dir", str(out), "--num-workers", "0", "--device", "cpu", "--batch-size", "2",
+              "--model-params", json.dumps(TINY["mambasleepnet"]), "--seeds", "0", "--epochs", "1", "--patience", "1",
+              "--quiet", "--select", "kappa", "--arms", "real", "gen_Deep-REM"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        check = run_folds.main(common + ["--inputs", "ibi+acc", "--acc", str(acc), "--check"])
+        run_folds.main(common + ["--inputs", "ibi+acc", "--acc", str(acc)])
+        summary = run_folds.main(common + ["--inputs", "acc", "--acc", str(acc), "--arms", "real"])
+    assert check["status"] == "checked"
+    assert {"real_acc", "gen_Deep-REM_acc", "real_acconly"} <= set(summary)
+    run = out / "mambasleepnet_sel-kappa"
+    both = json.loads((run / "real_acc" / "seed0" / "results.json").read_text())
+    assert both["settings"]["inputs"]["inputs"] == "ibi+acc"
+    assert both["settings"]["inputs"]["channels"] == ["ibi", "activity", "angle"]
+    assert both["settings"]["model"]["num_features"] == 3
+    assert both["pooled"]["epochs"] == sum(20 + k for k in range(12))
+    only = json.loads((run / "real_acconly" / "seed0" / "results.json").read_text())
+    assert only["settings"]["model"]["num_features"] == 2
+    with contextlib.redirect_stdout(io.StringIO()):                    # each arm with its own inputs
+        results = ensemble_eval.main(["--model", "mambasleepnet", "--folds", str(folder / "folds.json"),
+                                      "--sets", str(folder / "sets"), "--results", str(run),
+                                      "--arms", "real_acc", "real_acconly", "--seeds", "0", "--device", "cpu"])
+    for r, single in zip(results, (both, only)):
+        assert r["rows"]["seed 0"]["confusion"] == single["pooled"]["confusion"]
+    run_folds.use_inputs(None)
+    with pytest.raises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+        run_folds.main(common[:1] + ["watchsleepnet"] + common[2:] + ["--inputs", "acc", "--acc", str(acc)])
+    with pytest.raises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+        run_folds.main(common + ["--inputs", "acc"])

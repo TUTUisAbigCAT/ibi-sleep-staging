@@ -9,7 +9,10 @@ import json
 seed = 0
 
 class SSDataset(Dataset):
-    def __init__(self, dir, dataset, file_list = None, multiplier=1.0, downsample_rate=1, task="sleep_staging", return_file_name=False):
+    def __init__(self, dir, dataset, file_list = None, multiplier=1.0, downsample_rate=1, task="sleep_staging", return_file_name=False,
+                 inputs="ibi", acc_dir=None):
+        # inputs: "ibi" (one channel, items [epochs, 750] as before), "ibi+acc" or "acc" (items [epochs, channels, 750]
+        # with the wrist-acceleration channels of acc_inputs.py, read from acc_dir by participant and epoch_index)
         self.dir = dir
         print(dir)
         self.dataset = dataset
@@ -35,6 +38,17 @@ class SSDataset(Dataset):
             elif "mesa" in dataset:
                 self.files = [file for file in self.dir.glob("*.npz")]
                 print("MESA contains files: ", len(self.files))
+        if inputs not in ("ibi", "ibi+acc", "acc"):
+            raise ValueError(f"inputs must be ibi, ibi+acc or acc, got {inputs!r}")
+        self.inputs, self.acc_dir = inputs, acc_dir
+        if inputs != "ibi":
+            import acc_inputs
+            if acc_dir is None:
+                raise ValueError(f"inputs {inputs!r} need acc_dir (the folder of extract_acc.py files)")
+            if downsample_rate != 1:
+                raise ValueError("ACC inputs are 25 Hz: downsample_rate must be 1")
+            for file in self.files:          # computed once here, so DataLoader workers share it
+                acc_inputs.participant(acc_dir, acc_inputs.subject_of(Path(file).stem))
 
     def __len__(self):
         return len(self.files)
@@ -65,6 +79,15 @@ class SSDataset(Dataset):
         labels = labels[::num_samples]
         labels = labels[:num_segments]
         labels = self.remap_labels(labels, self.task)
+        if self.inputs != "ibi":
+            import acc_inputs
+            if "epoch_index" not in data.files:
+                raise ValueError(f"{file_path.name}: ACC inputs need the night's epoch_index")
+            acc = acc_inputs.night_channels(self.acc_dir, acc_inputs.subject_of(file_path.stem),
+                                            data["epoch_index"])[:num_segments].transpose(0, 2, 1)
+            if acc.shape[0] != num_segments:
+                raise ValueError(f"{file_path.name}: {num_segments} IBI epochs but {acc.shape[0]} epoch_index entries")
+            ibi = (np.concatenate([ibi[:, None, :], acc], axis=1) if self.inputs == "ibi+acc" else acc)
 
         if num_segments > 1100:
             ibi = ibi[:1100]
@@ -72,7 +95,7 @@ class SSDataset(Dataset):
             num_segments = 1100
 
         # Convert data to PyTorch tensors
-        ibi = torch.from_numpy(ibi).float()
+        ibi = torch.from_numpy(np.ascontiguousarray(ibi)).float()
         labels = torch.from_numpy(labels).long()
 
         if self.return_file_name:

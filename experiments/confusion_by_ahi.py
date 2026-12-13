@@ -81,6 +81,7 @@ def predict_seed(folder, folds, real, modules, device):
     result = json.loads((folder / "results.json").read_text(encoding="utf-8"))
     names, model = result["classes"], result["model"]
     params = model_params(modules, model, result["settings"].get("model", {}), len(names))
+    run_folds.use_inputs(result["settings"].get("inputs"))
     out = {}
     for k, fold in enumerate(folds, start=1):
         path = folder / f"{model}_fold{k}.pt"
