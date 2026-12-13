@@ -461,11 +461,44 @@ def test_run_folds_with_acc_inputs(experiment):
     with contextlib.redirect_stdout(io.StringIO()):                    # each arm with its own inputs
         results = ensemble_eval.main(["--model", "mambasleepnet", "--folds", str(folder / "folds.json"),
                                       "--sets", str(folder / "sets"), "--results", str(run),
-                                      "--arms", "real_acc", "real_acconly", "--seeds", "0", "--device", "cpu"])
+                                      "--arms", "real_acc", "real_acconly", "--seeds", "0", "--device", "cpu",
+                                      "--combine", "real_acc+real_acconly", "real_acc+real_acc"])
     for r, single in zip(results, (both, only)):
         assert r["rows"]["seed 0"]["confusion"] == single["pooled"]["confusion"]
+    assert [r["arm"] for r in results[2:]] == ["real_acc+real_acconly", "real_acc+real_acc"]
+    assert results[3]["rows"]["ensemble"]["confusion"] == results[0]["rows"]["ensemble"]["confusion"]
+    assert sum(map(sum, results[2]["rows"]["ensemble"]["confusion"])) == both["pooled"]["epochs"]
     run_folds.use_inputs(None)
     with pytest.raises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
         run_folds.main(common[:1] + ["watchsleepnet"] + common[2:] + ["--inputs", "acc", "--acc", str(acc)])
     with pytest.raises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
         run_folds.main(common + ["--inputs", "acc"])
+
+
+def test_combination_averages_each_arms_seed_ensemble():
+    import ensemble_eval
+
+    rng = np.random.default_rng(0)
+    folds = [dict(fold=1, val=["A"], test=["B"]), dict(fold=2, val=["B"], test=["A"])]
+    true = {"A": rng.integers(0, 4, 30), "B": rng.integers(0, 4, 40)}
+
+    def arm(n_seeds):
+        return {s: [{sid: (true[sid], rng.dirichlet(np.ones(4), len(true[sid]))) for sid in true} for _ in folds]
+                for s in range(n_seeds)}
+
+    x, y = arm(3), arm(2)
+    res = ensemble_eval.evaluate_combination(["x", "y"], dict(x=x, y=y), folds, 4, "macro_f1")
+    trues, preds = [], []
+    for i, fold in enumerate(folds):
+        sid = fold["test"][0]
+        mean_x = np.mean([x[s][i][sid][1] for s in x], axis=0)        # equal weight per arm, not per model
+        mean_y = np.mean([y[s][i][sid][1] for s in y], axis=0)
+        trues.append(true[sid]); preds.append(np.argmax((mean_x + mean_y) / 2, axis=1))
+    import run_folds
+    expected = run_folds.scores(np.concatenate(trues), np.concatenate(preds), 4)
+    assert res["rows"]["ensemble"]["confusion"] == expected["confusion"]
+    assert res["seeds"] == {"x": [0, 1, 2], "y": [0, 1]} and "ensemble + bias" in res["rows"]
+    y[0][0]["B"] = (true["B"][::-1], y[0][0]["B"][1])                 # a different night: refused
+    y[1][0]["B"] = (true["B"][::-1], y[1][0]["B"][1])
+    with pytest.raises(ValueError):
+        ensemble_eval.evaluate_combination(["x", "y"], dict(x=x, y=y), folds, 4, "macro_f1")
