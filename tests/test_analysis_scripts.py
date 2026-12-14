@@ -117,6 +117,39 @@ def test_trend_calibration_keeps_the_generators_own_window_changes(tmp_path):
                                         "--output-dir", "o{fold}", "--smooth", "20"])
 
 
+def test_model_calibration_takes_the_real_level_without_its_short_term_part(tmp_path):
+    import calibrate_generated
+    import window_level_diagnosis as wld
+    from test_window_level_diagnosis import CONTRAST, stage_bouts
+
+    rng = np.random.default_rng(5)
+    (tmp_path / "real").mkdir(); (tmp_path / "gen_fold0").mkdir()
+    n = 720
+    stages = stage_bouts(rng, n)
+    contrast = np.array([CONTRAST[s] for s in stages])
+    real_means = 0.95 + 0.05 * np.sin(np.arange(n) / 70) + contrast + rng.normal(0, 0.03, n)   # 30 ms short-term
+    real = ibi_night(tmp_path / "real" / "S001.npz", real_means, np.full(n, 0.05), rng, stages)
+    gen_means = 0.95 + 0.5 * contrast + rng.normal(0, 0.07, n)        # its own 70 ms window-to-window jumps
+    ibi_night(tmp_path / "gen_fold0" / "S001.npz", gen_means, np.full(n, 0.06), rng, stages)
+    folds = tmp_path / "folds.json"
+    folds.write_text(json.dumps(dict(folds=[dict(fold=0, train=["S001"], val=[], test=[])])))
+    with contextlib.redirect_stdout(io.StringIO()):
+        calibrate_generated.main(["--folds", str(folds), "--real", str(tmp_path / "real"), "--generated",
+                                  str(tmp_path / "gen_fold{fold}"), "--output-dir", str(tmp_path / "model{fold}"),
+                                  "--smooth", "model"])
+    with np.load(tmp_path / "model0" / "S001.npz") as z:
+        cal = z["data"].reshape(-1, EPOCH).astype(float)
+        assert json.loads(str(z["calibration"]))["smooth"] == "model"
+    names = np.array([wld.CLASSES[int(c)] for c in stages])
+    parts = wld.split(real.mean(1), names, np.arange(n) + 5, 10, 240, 5)
+    target = real.mean(1) - parts["rest"]
+    assert np.abs(cal.mean(1) - target).max() < 1e-4                  # the real level without its rest
+    gap = cal.mean(1) - real.mean(1)
+    assert np.corrcoef(gap, parts["rest"])[0, 1] < -0.99               # what is missing is the short-term part
+    assert np.std(gap) * 1000 == pytest.approx(np.std(parts["rest"]) * 1000, rel=0.01)
+    assert np.allclose(cal.std(1), 0.05, atol=0.003)                   # the spread: a constant real SD
+
+
 def test_drift_by_hour(nights):
     import ibi_drift
 

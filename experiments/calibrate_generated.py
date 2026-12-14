@@ -3,7 +3,7 @@ r"""Generated IBI nights with each 30-s window's level and spread set to the rea
   python experiments/calibrate_generated.py --folds FOLDS/folds.json --real REAL \
       --generated ".../ppg50ctx_fold{fold}_self_e20/ibi_elgendi_local_fix/night_npz" \
       --output-dir ".../ppg50ctx_fold{fold}_self_e20/ibi_elgendi_local_fix/night_npz_cal" [--match mean sd] \
-      [--smooth 1 | K | night]
+      [--smooth 1 | K | night | model]
 
 A test of how much the classifier would gain if the generator got every window's mean IBI and beat-to-beat
 spread right (what conditioning the generator on them could give at best), without training a generator.
@@ -26,6 +26,13 @@ valid in both nights. The generated window keeps its own deviation from that tre
 window-to-window (stage) changes stay and only its baseline and drift are set from the real night: what a
 generator given the night's slow heart-rate course as a condition would have to produce. A window is changed when
 it is valid in the generated night and its neighbourhood has a window valid in both.
+
+--smooth model sets every window to the real night's level without its short-term part: the real window means
+(and SDs) are split as in window_level_diagnosis.py into slow (cosine terms down to 2 h), stage, medium (21-window
+mean of the remainder) and rest, and the generated window takes slow + stage + medium, not rest. The generator's
+own window-to-window jumps are gone, and so are the real night's short events (arousals, movements, noise): what a
+two-level generator with a smooth, stage-consistent level would give. Windows without enough valid samples in
+either night stay as generated.
 """
 from __future__ import annotations
 
@@ -47,18 +54,18 @@ def parse_args(argv=None):
     parser.add_argument("--match", nargs="+", choices=["mean", "sd"], default=["mean", "sd"])
     parser.add_argument("--min-samples", type=int, default=125, help="valid samples a window needs (of 750)")
     parser.add_argument("--max-scale", type=float, default=3.0)
-    parser.add_argument("--smooth", default="1", help="1 (each window), K windows (odd) or night")
+    parser.add_argument("--smooth", default="1", help="1 (each window), K windows (odd), night or model")
     parser.add_argument("--only-folds", type=int, nargs="+", default=None)
     args = parser.parse_args(argv)
-    if args.smooth == "night":
+    if args.smooth in ("night", "model"):
         args.half = None
     else:
         try:
             k = int(args.smooth)
         except ValueError:
-            parser.error("--smooth must be 1, an odd number of windows or night")
+            parser.error("--smooth must be 1, an odd number of windows, night or model")
         if k < 1 or k % 2 == 0:
-            parser.error("--smooth must be 1, an odd number of windows or night")
+            parser.error("--smooth must be 1, an odd number of windows, night or model")
         args.half = (k - 1) // 2
     return args
 
@@ -126,6 +133,36 @@ def calibrate_trend(gen, real, index, match, min_samples, max_scale, half):
     return out, rows, (target - g_mean)[rows], scale[rows]
 
 
+def calibrate_model(gen, real, codes, index, match, min_samples, max_scale, half=10, period_epochs=240,
+                    min_windows=5):
+    """Each window to the real night's slow + stage + medium level and spread (window_level_diagnosis.split)."""
+    from window_level_diagnosis import CLASSES, split
+
+    g_mean, g_sd, g_ok = window_stats(gen, min_samples)
+    r_mean, r_sd, r_ok = window_stats(real, min_samples)
+    names = np.array([CLASSES.get(int(c), "") for c in codes])
+    targets, ok = {}, None
+    for key, values in (("mean", r_mean), ("sd", r_sd)):
+        parts = split(np.where(r_ok, values, np.nan), names, index, half, period_epochs, min_windows)
+        if parts is None:
+            return gen.copy(), np.zeros(len(gen), bool), np.array([]), np.array([])
+        targets[key] = values - parts["rest"]
+        ok = parts["ok"]
+    rows = g_ok & ok
+    scale = np.ones(len(gen))
+    if "sd" in match:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = targets["sd"] / g_sd
+        scale = np.where(rows & (g_sd > 0) & np.isfinite(ratio), np.clip(np.nan_to_num(ratio, nan=1.0),
+                                                                        1 / max_scale, max_scale), 1.0)
+    target = np.where(rows, np.nan_to_num(targets["mean"]), g_mean) if "mean" in match else g_mean
+    out = gen.copy()
+    valid = (gen > 0) & rows[:, None]
+    moved = (gen - g_mean[:, None]) * scale[:, None] + target[:, None]
+    out[valid] = np.maximum(moved[valid], 0.2)
+    return out, rows, (target - g_mean)[rows], scale[rows]
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.max_scale < 1:
@@ -158,11 +195,15 @@ def main(argv=None):
             n = gen_night["data"].size // EPOCH
             gen = gen_night["data"].reshape(-1)[: n * EPOCH].reshape(n, EPOCH).astype(np.float64)
             real = real_data.reshape(-1)[: n * EPOCH].reshape(n, EPOCH).astype(np.float64)
-            if args.half == 0:                                 # each window: the real window's own values
+            index = (np.asarray(gen_night["epoch_index"], dtype=np.int64)[:n] if "epoch_index" in gen_night
+                     else np.arange(n))
+            if args.smooth == "model":                        # the real level without its short-term part
+                codes = np.asarray(real_stages).reshape(-1)[: n * EPOCH][::EPOCH]
+                out, rows, shift, scale = calibrate_model(gen, real, codes, index, args.match, args.min_samples,
+                                                          args.max_scale)
+            elif args.half == 0:                               # each window: the real window's own values
                 out, rows, shift, scale = calibrate(gen, real, args.match, args.min_samples, args.max_scale)
             else:
-                index = (np.asarray(gen_night["epoch_index"], dtype=np.int64)[:n] if "epoch_index" in gen_night
-                         else np.arange(n))
                 out, rows, shift, scale = calibrate_trend(gen, real, index, args.match, args.min_samples,
                                                           args.max_scale, args.half)
             data = gen_night["data"].reshape(-1).astype(np.float32).copy()
