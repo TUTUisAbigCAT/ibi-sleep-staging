@@ -83,6 +83,8 @@ class SSDataset(Dataset):
             import acc_inputs
             if "epoch_index" not in data.files:
                 raise ValueError(f"{file_path.name}: ACC inputs need the night's epoch_index")
+            if "donor" in data.files:                  # another person's epochs: this participant's ACC does not fit
+                raise ValueError(f"{file_path.name}: a hypnogram-transfer night (donor {data['donor']}) has no ACC")
             acc = acc_inputs.night_channels(self.acc_dir, acc_inputs.subject_of(file_path.stem),
                                             data["epoch_index"])[:num_segments].transpose(0, 2, 1)
             if acc.shape[0] != num_segments:

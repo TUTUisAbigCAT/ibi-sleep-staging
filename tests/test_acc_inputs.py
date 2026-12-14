@@ -92,6 +92,12 @@ def test_dataset_adds_the_acc_of_each_nights_epochs(tmp_path):
                              acc_dir=acc)[0]
     with pytest.raises(ValueError):
         data_setup.SSDataset(dir=nights, dataset="dreamt_pibi", file_list=["S001.npz"], inputs="ibi+acc")
+    with np.load(nights / "S001__copy2.npz") as z:                     # a hypnogram-transfer night: refused
+        np.savez_compressed(nights / "S001__copy4.npz", donor=np.array("S009"), **{k: z[k] for k in z.files})
+    with pytest.raises(ValueError, match="donor"):
+        data_setup.SSDataset(dir=nights, dataset="dreamt_pibi", file_list=["S001__copy4.npz"], inputs="ibi+acc",
+                             acc_dir=acc)[0]
+    assert data_setup.SSDataset(dir=nights, dataset="dreamt_pibi", file_list=["S001__copy4.npz"])[0][0].ndim == 2
 
 
 def test_mamba_takes_several_channels():
