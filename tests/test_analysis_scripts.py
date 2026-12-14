@@ -117,6 +117,68 @@ def test_trend_calibration_keeps_the_generators_own_window_changes(tmp_path):
                                         "--output-dir", "o{fold}", "--smooth", "20"])
 
 
+def test_stretched_nights_take_their_source_epochs_real_windows(tmp_path):
+    import calibrate_generated
+
+    rng = np.random.default_rng(6)
+    (tmp_path / "real").mkdir(); (tmp_path / "long_fold0").mkdir()
+    n = 400
+    stages = rng.choice([0, 2, 3, 4], n)
+    r_means = 0.9 + 0.05 * np.sin(np.arange(n) / 40) + rng.normal(0, 0.03, n)
+    real = ibi_night(tmp_path / "real" / "S001.npz", r_means, rng.uniform(0.03, 0.08, n), rng, stages)
+    rows = np.concatenate([[k, k] if stages[k] == 3 else [k] for k in range(n)])   # Deep epochs twice
+    rows = rows[rows != 7]                                            # and one epoch dropped
+    m = len(rows)
+    z = rng.standard_normal((m, EPOCH))
+    gen = 1.0 + rng.normal(0, 0.07, m)[:, None] + 0.03 * z
+    gen[3] = 0.0                                                      # an invalid generated window
+    np.savez_compressed(tmp_path / "long_fold0" / "S001.npz", data=gen.reshape(-1, 1).astype(np.float32),
+                        stages=np.repeat(stages[rows], EPOCH), fs=np.array(25), epoch_index=rows + 5)
+    folds = tmp_path / "folds.json"
+    folds.write_text(json.dumps(dict(folds=[dict(fold=0, train=["S001"], val=[], test=[])])))
+
+    def run(out, *extra):
+        with contextlib.redirect_stdout(io.StringIO()):
+            calibrate_generated.main(["--folds", str(folds), "--real", str(tmp_path / "real"), "--generated",
+                                      str(tmp_path / "long_fold{fold}"), "--output-dir", str(tmp_path / out),
+                                      *extra])
+
+    run("cal{fold}")
+    with np.load(tmp_path / "cal0" / "S001.npz") as z:
+        cal = z["data"].reshape(-1, EPOCH).astype(float)
+        assert np.array_equal(z["epoch_index"], rows + 5) and cal.shape == (m, EPOCH)
+    keep = np.arange(m) != 3
+    assert np.allclose(cal[keep].mean(1), real[rows][keep].mean(1), atol=1e-4)   # each: its source epoch's
+    assert np.allclose(cal[keep].std(1), real[rows][keep].std(1), atol=1e-4)
+    assert (cal[3] == 0).all()
+    first, second = np.flatnonzero(rows == rows[np.diff(rows, prepend=-1) == 0][0])
+    assert not np.allclose(cal[first], cal[second])                   # a repeat keeps its own beats
+    report = json.loads((tmp_path / "cal0" / "calibration.json").read_text())["nights"]["S001"]
+    assert report["stretched"] and report["repeated_windows"] == int((stages == 3).sum())
+    assert report["changed"] == m - 1
+
+    with pytest.raises(SystemExit, match="only --smooth 1"):           # checked before anything is written
+        run("trend{fold}", "--smooth", "21")
+    assert not (tmp_path / "trend0").exists()
+    wrong = np.load(tmp_path / "long_fold0" / "S001.npz")
+    bad_stages = np.repeat(np.where(stages[rows] == 3, 2, stages[rows]), EPOCH)
+    (tmp_path / "bad_fold0").mkdir()
+    np.savez_compressed(tmp_path / "bad_fold0" / "S001.npz", data=wrong["data"], stages=bad_stages,
+                        fs=np.array(25), epoch_index=rows + 5)
+    with pytest.raises(SystemExit, match="stages differ"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            calibrate_generated.main(["--folds", str(folds), "--real", str(tmp_path / "real"), "--generated",
+                                      str(tmp_path / "bad_fold{fold}"), "--output-dir", str(tmp_path / "b{fold}")])
+    (tmp_path / "donor_fold0").mkdir()
+    np.savez_compressed(tmp_path / "donor_fold0" / "S001.npz", data=wrong["data"], stages=wrong["stages"],
+                        fs=np.array(25), epoch_index=rows + 5, donor=np.array("S009"))
+    with pytest.raises(SystemExit, match="hypnogram-transfer"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            calibrate_generated.main(["--folds", str(folds), "--real", str(tmp_path / "real"), "--generated",
+                                      str(tmp_path / "donor_fold{fold}"), "--output-dir", str(tmp_path / "d{fold}")])
+    assert not (tmp_path / "b0").exists() and not (tmp_path / "d0").exists()
+
+
 def test_model_calibration_takes_the_real_level_without_its_short_term_part(tmp_path):
     import calibrate_generated
     import window_level_diagnosis as wld

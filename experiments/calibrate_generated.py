@@ -33,6 +33,12 @@ mean of the remainder) and rest, and the generated window takes slow + stage + m
 own window-to-window jumps are gone, and so are the real night's short events (arousals, movements, noise): what a
 two-level generator with a smooth, stage-consistent level would give. Windows without enough valid samples in
 either night stay as generated.
+
+Stretched nights (generate_stretched_nights.py: some epochs repeated or dropped, so the night is longer or shorter
+than the real one) are matched by epoch_index: every generated window, a repeat too, takes the real window of its
+source epoch, whose stage must be the same (--smooth 1 only). Hypnogram-transfer nights (with a donor) are refused:
+this participant has no real windows for the donor's epochs. Every night is checked before anything is written;
+calibration.json marks the stretched ones and counts their repeated windows.
 """
 from __future__ import annotations
 
@@ -68,6 +74,36 @@ def parse_args(argv=None):
             parser.error("--smooth must be 1, an odd number of windows, night or model")
         args.half = (k - 1) // 2
     return args
+
+
+def epoch_codes(stages, epochs):
+    return np.asarray(stages).reshape(-1)[: epochs * EPOCH][::EPOCH]
+
+
+def real_rows(path, real_dir):
+    """None when the generated night has the real night's epochs (same stages); for a stretched night, the real
+    row of every generated row, matched by epoch_index. SystemExit for a night that cannot be calibrated."""
+    with np.load(path, allow_pickle=True) as z:
+        if "donor" in z.files:
+            raise SystemExit(f"{path.name}: a hypnogram-transfer night (donor {z['donor']}): this participant has "
+                             "no real windows for the donor's epochs")
+        g_stages = np.asarray(z["stages"])
+        g_index = np.asarray(z["epoch_index"], dtype=np.int64) if "epoch_index" in z.files else None
+    with np.load(real_dir / path.name, allow_pickle=True) as z:
+        r_stages = np.asarray(z["stages"])
+        r_index = np.asarray(z["epoch_index"], dtype=np.int64) if "epoch_index" in z.files else None
+    if np.array_equal(g_stages, r_stages):
+        return None
+    if g_index is None or r_index is None:
+        raise SystemExit(f"{path.name}: the generated and the real night differ in length or stages")
+    row_of = {int(e): k for k, e in enumerate(r_index[: r_stages.size // EPOCH])}
+    g_epochs = min(g_index.size, g_stages.size // EPOCH)
+    rows = np.array([row_of.get(int(e), -1) for e in g_index[:g_epochs]], dtype=np.int64)
+    if (rows < 0).any():
+        raise SystemExit(f"{path.name}: {int((rows < 0).sum())} generated epochs are not in the real night")
+    if not np.array_equal(epoch_codes(g_stages, g_epochs), epoch_codes(r_stages, r_stages.size // EPOCH)[rows]):
+        raise SystemExit(f"{path.name}: the generated epochs' stages differ from the real epochs' (by epoch_index)")
+    return rows
 
 
 def window_stats(ibi, min_samples):
@@ -180,6 +216,14 @@ def main(argv=None):
         if not source.is_dir():
             raise SystemExit(f"no generated folder: {source}")
         plans.append((fold, source, target))
+    rows_of = {}                                              # every night checked before anything is written
+    for fold, source, target in plans:
+        for path in sorted(source.glob("*.npz")):
+            rows_of[path] = real_rows(path, real_dir)
+    stretched = sorted({p.name for p, rows in rows_of.items() if rows is not None})
+    if stretched and args.smooth != "1":
+        raise SystemExit(f"stretched nights ({', '.join(stretched[:3])}{', ...' if len(stretched) > 3 else ''}): "
+                         "only --smooth 1")
     options = dict(match=args.match, min_samples=args.min_samples, max_scale=args.max_scale, real=str(real_dir),
                    smooth=args.smooth)
     for fold, source, target in plans:
@@ -190,11 +234,12 @@ def main(argv=None):
                 gen_night = {k: z[k] for k in z.files}
             with np.load(real_dir / path.name, allow_pickle=True) as z:
                 real_data, real_stages = z["data"], z["stages"]
-            if gen_night["data"].shape != real_data.shape or not np.array_equal(gen_night["stages"], real_stages):
-                raise SystemExit(f"{path.name}: the generated and the real night differ in length or stages")
+            source_rows = rows_of[path]
             n = gen_night["data"].size // EPOCH
             gen = gen_night["data"].reshape(-1)[: n * EPOCH].reshape(n, EPOCH).astype(np.float64)
-            real = real_data.reshape(-1)[: n * EPOCH].reshape(n, EPOCH).astype(np.float64)
+            real_epochs = real_data.size // EPOCH
+            real = real_data.reshape(-1)[: real_epochs * EPOCH].reshape(real_epochs, EPOCH).astype(np.float64)
+            real = real[:n] if source_rows is None else real[source_rows[:n]]
             index = (np.asarray(gen_night["epoch_index"], dtype=np.int64)[:n] if "epoch_index" in gen_night
                      else np.arange(n))
             if args.smooth == "model":                        # the real level without its short-term part
@@ -214,12 +259,18 @@ def main(argv=None):
             report[path.stem] = dict(windows=int(n), changed=int(rows.sum()),
                                      mean_abs_shift_ms=float(np.abs(shift).mean() * 1000) if shift.size else None,
                                      median_scale=float(np.median(scale)) if scale.size else None)
+            if source_rows is not None:
+                report[path.stem].update(stretched=True,
+                                         repeated_windows=int(n - np.unique(source_rows[:n]).size))
         (target / "calibration.json").write_text(json.dumps(dict(options=options, nights=report), indent=1),
                                                  encoding="utf-8")
         shifts = [v["mean_abs_shift_ms"] for v in report.values() if v["mean_abs_shift_ms"] is not None]
         scales = [v["median_scale"] for v in report.values() if v["median_scale"] is not None]
         changed = sum(v["changed"] for v in report.values()) / max(1, sum(v["windows"] for v in report.values()))
-        print(f"fold {fold['fold']}: {len(report)} nights, {changed:.1%} of windows calibrated, mean |shift| "
+        longer = [v for v in report.values() if v.get("stretched")]
+        note = (f" ({len(longer)} stretched, {sum(v['repeated_windows'] for v in longer)} repeated windows)"
+                if longer else "")
+        print(f"fold {fold['fold']}: {len(report)} nights{note}, {changed:.1%} of windows calibrated, mean |shift| "
               f"{np.mean(shifts) if shifts else float('nan'):.0f} ms, median scale "
               f"{np.median(scales) if scales else float('nan'):.2f} -> {target}")
     return dict(folds=[f["fold"] for f, _, _ in plans])
