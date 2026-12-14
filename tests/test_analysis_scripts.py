@@ -75,6 +75,48 @@ def test_calibration_matches_the_real_windows(nights):
     assert np.allclose(level[keep].std(1), 0.03, atol=1e-3)
 
 
+def test_trend_calibration_keeps_the_generators_own_window_changes(tmp_path):
+    import calibrate_generated
+
+    rng = np.random.default_rng(4)
+    (tmp_path / "real").mkdir(); (tmp_path / "gen_fold0").mkdir()
+    n = 960
+    stages = rng.choice([0, 2, 3, 4], n)
+    r_means = 0.9 + 0.05 * np.sin(np.arange(n) / 50)
+    real = ibi_night(tmp_path / "real" / "S001.npz", r_means, np.full(n, 0.06), rng, stages)
+    drift = np.linspace(0.0, 0.08, n)
+    bump = np.where(stages == 3, 0.02, 0.0)                           # the generator's own stage-3 change
+    ibi_night(tmp_path / "gen_fold0" / "S001.npz", r_means + drift + bump, np.full(n, 0.03), rng, stages)
+    folds = tmp_path / "folds.json"
+    folds.write_text(json.dumps(dict(folds=[dict(fold=0, train=["S001"], val=[], test=[])])))
+
+    def run(smooth):
+        with contextlib.redirect_stdout(io.StringIO()):
+            calibrate_generated.main(["--folds", str(folds), "--real", str(tmp_path / "real"), "--generated",
+                                      str(tmp_path / "gen_fold{fold}"), "--output-dir",
+                                      str(tmp_path / f"cal_{smooth}" / "fold{fold}"), "--smooth", smooth])
+        with np.load(tmp_path / f"cal_{smooth}" / "fold0" / "S001.npz") as z:
+            assert json.loads(str(z["calibration"]))["smooth"] == smooth
+            return z["data"].reshape(-1, EPOCH).astype(float)
+
+    gap = {}
+    for smooth in ("1", "21", "night"):
+        cal = run(smooth)
+        assert np.allclose(cal.std(1), 0.06, atol=2e-3)                 # the spread set in every case
+        gap[smooth] = cal.mean(1) - real.mean(1)
+    assert np.abs(gap["1"]).max() < 1e-4                               # each window: the real values
+    for smooth in ("21", "night"):                                     # trend: the stage-3 change stays
+        stage3 = gap[smooth][stages == 3].mean() - gap[smooth][stages != 3].mean()
+        assert stage3 == pytest.approx(0.02, abs=0.003)
+    early, late = gap["21"][20:120].mean(), gap["21"][-120:-20].mean()
+    assert abs(late - early) < 0.005                                   # the drift is gone with a 10-min trend
+    early, late = gap["night"][:100].mean(), gap["night"][-100:].mean()
+    assert late - early == pytest.approx(0.07, abs=0.01)               # a night-level shift leaves the drift
+    with pytest.raises(SystemExit):
+        calibrate_generated.parse_args(["--folds", "f", "--real", "r", "--generated", "g{fold}",
+                                        "--output-dir", "o{fold}", "--smooth", "20"])
+
+
 def test_drift_by_hour(nights):
     import ibi_drift
 
