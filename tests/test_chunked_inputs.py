@@ -149,3 +149,24 @@ def test_night_batch_pads_the_last_chunk():
     assert torch.count_nonzero(x[2, 2:]) == 0 and torch.count_nonzero(x[2, :2]) > 0
     x, lengths = inference_cost.night_batch(10, None, 3)
     assert tuple(x.shape) == (1, 10, 3, 750) and lengths.tolist() == [10]
+
+
+def test_plot_input_length(tmp_path):
+    import plot_input_length
+
+    classes = ["W", "Light", "Deep", "REM"]
+    for folder, kappas in (("real_chunk1", [0.1, 0.2]), ("real_chunk120", [0.3]), ("real", [0.4, 0.5, 0.6])):
+        for seed, k in enumerate(kappas):
+            d = tmp_path / "run" / folder / f"seed{seed}"
+            d.mkdir(parents=True)
+            (d / "results.json").write_text(json.dumps(dict(seed=seed, classes=classes, pooled=dict(
+                kappa=k, macro_f1=k + 0.1, f1=[k, k + 0.2, k / 2, k / 3]))))
+    with contextlib.redirect_stdout(io.StringIO()):
+        out = plot_input_length.main(["--results", str(tmp_path / "run"), "--output", str(tmp_path / "fig.png"),
+                                      "--csv", str(tmp_path / "fig.csv")])
+    table = out["table"]
+    assert abs(table[("real", 1, "kappa")]["mean"] - 0.15) < 1e-12 and table[("real", 120, "kappa")]["sd"] == 0.0
+    assert abs(table[("real", None, "f1_Deep")]["mean"] - 0.25) < 1e-12
+    assert out["missing"] == ["real 4 h"]                               # 480 not run: left out and named
+    assert (tmp_path / "fig.png").stat().st_size > 10_000
+    assert len((tmp_path / "fig.csv").read_text().splitlines()) == 1 + 3 * 6
