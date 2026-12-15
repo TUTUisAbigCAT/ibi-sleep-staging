@@ -23,6 +23,17 @@ then the arms averaged with equal weight, e.g. real_acc+aug_gen_all puts a model
 IBI-only model (better at REM and Deep) together. Every arm is predicted with its own inputs (results.json), on
 the same real validation and test nights. Rows: ensemble, ensemble + bias. An arm used only in --combine is
 loaded but not reported on its own.
+
+--hmm adds "ensemble + hmm" (and "weighted + hmm"): temporal smoothing by forward-backward over each night, a
+4-state HMM whose transitions come from the fold's training participants' real nights (SETS/real/fold<k>),
+the emissions the classifier's probabilities divided by q, their mean over the fold's validation nights (the
+classifier's own prior: trained with class weights, it is not the true class shares, and dividing by those would
+pile up evidence for the rare classes along a night). The transitions are A_lam = lam A + (1 - lam) 1 q^T: lam 0
+gives back the unsmoothed probabilities, lam 1 the full HMM; lam is chosen per fold on the validation nights
+(--objective), then applied to the test nights.
+--tune-weights adds "weighted" for every --combine: instead of equal weights, the arms' weights (a grid of
+--weight-step on the simplex) chosen per fold on the validation nights. The chosen strengths and weights are
+printed and stored. Neither ever sees a test night.
 """
 from __future__ import annotations
 
@@ -39,6 +50,8 @@ import numpy as np
 import run_folds as rf
 
 GRID = np.round(np.arange(-3.0, 3.0001, 0.1), 2)
+LAMBDAS = (0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 0.95, 1.0)
+EPOCH = 750                                                 # samples per 30-s epoch at 25 Hz
 
 
 def parse_args(argv=None):
@@ -56,7 +69,13 @@ def parse_args(argv=None):
     parser.add_argument("--objective", choices=["macro_f1", "kappa"], default="macro_f1")
     parser.add_argument("--device", default=None)
     parser.add_argument("--output-dir", type=Path, default=None, help="default: the --results folder")
+    parser.add_argument("--hmm", action="store_true", help="add HMM-smoothed rows (strength tuned on validation)")
+    parser.add_argument("--tune-weights", action="store_true", help="add combinations with arm weights tuned on "
+                        "validation")
+    parser.add_argument("--weight-step", type=float, default=0.1)
     args = parser.parse_args(argv)
+    if not 0 < args.weight_step <= 0.5 or abs(round(1 / args.weight_step) * args.weight_step - 1) > 1e-9:
+        parser.error("--weight-step must divide 1, e.g. 0.1, 0.05 or 0.25")
     args.combinations = [c.split("+") for c in args.combine]
     if any(len(c) < 2 or "" in c for c in args.combinations):
         parser.error("--combine takes arms joined by +, e.g. real_acc+aug_gen_all")
@@ -159,7 +178,106 @@ def argmax_rows(nights_by_fold, folds, n):
     return rf.scores(t, p, n)
 
 
-def evaluate_arm(arm, probs, folds, n, objective):
+def transition_stats(sets, folds, n, remap):
+    """Per fold (transitions [n, n], class shares [n]) of the fold's training participants' real nights,
+    epoch to epoch within a night, add-one smoothed. remap: stage codes -> classes (-1: none)."""
+    stats = []
+    for fold in folds:
+        counts, shares = np.ones((n, n)), np.ones(n)
+        for sid in fold["train"]:
+            with np.load(Path(sets) / "real" / f"fold{fold['fold']}" / f"{sid}.npz") as z:
+                labels = np.asarray(remap(np.asarray(z["stages"]).reshape(-1)[::EPOCH]), dtype=int)
+            ok = labels >= 0
+            np.add.at(shares, labels[ok], 1)
+            pair = ok[:-1] & ok[1:]
+            np.add.at(counts, (labels[:-1][pair], labels[1:][pair]), 1)
+        stats.append((counts / counts.sum(axis=1, keepdims=True), shares / shares.sum()))
+    return stats
+
+
+def smooth(probs, transition, prior):
+    """Forward-backward posteriors of an HMM with these transitions and the classifier's probabilities divided by
+    the prior as emissions; with every transition row equal to the prior it returns the probabilities unchanged."""
+    e = np.clip(np.asarray(probs, dtype=np.float64), 1e-12, None) / prior
+    steps, n = e.shape
+    alpha, scale = np.empty((steps, n)), np.empty(steps)
+    a = prior * e[0]
+    scale[0] = a.sum()
+    alpha[0] = a / scale[0]
+    for t in range(1, steps):
+        a = (alpha[t - 1] @ transition) * e[t]
+        scale[t] = a.sum()
+        alpha[t] = a / scale[t]
+    beta = np.ones((steps, n))
+    for t in range(steps - 2, -1, -1):
+        beta[t] = transition @ (e[t + 1] * beta[t + 1]) / scale[t + 1]
+    post = alpha * beta
+    return post / post.sum(axis=1, keepdims=True)
+
+
+def objective_value(nights, sids, n, objective):
+    true = np.concatenate([nights[s][0] for s in sids])
+    pred = np.concatenate([np.argmax(nights[s][1], axis=1) for s in sids])
+    return rf.scores(true, pred, n).get(objective, -1.0)
+
+
+def hmm_smoothed(nights_by_fold, folds, stats, n, objective, lambdas=LAMBDAS):
+    """Per fold the transition strength maximising the objective on the validation nights (ties: the weaker),
+    applied to every night of the fold, the emissions divided by the mean probabilities on the validation nights:
+    (test scores, strengths, smoothed nights per fold)."""
+    out, chosen = [], []
+    for i, fold in enumerate(folds):
+        transitions = stats[i][0]
+        prior = np.mean(np.concatenate([nights_by_fold[i][s][1] for s in fold["val"]]), axis=0)
+        prior = prior / prior.sum()
+        best = None
+        for lam in lambdas:
+            t = lam * transitions + (1 - lam) * np.tile(prior, (n, 1))
+            val = {s: (nights_by_fold[i][s][0], smooth(nights_by_fold[i][s][1], t, prior)) for s in fold["val"]}
+            value = objective_value(val, fold["val"], n, objective)
+            if best is None or value > best[0] + 1e-9:
+                best = (value, lam, t)
+        chosen.append(best[1])
+        out.append({s: (true, smooth(p, best[2], prior)) for s, (true, p) in nights_by_fold[i].items()})
+    return argmax_rows(out, folds, n), chosen, out
+
+
+def simplex(k, step):
+    """Every weight vector of k non-negative multiples of step that sum to 1."""
+    m = int(round(1 / step))
+    out = []
+
+    def fill(prefix, left, slots):
+        if slots == 1:
+            out.append(np.array(prefix + [left], dtype=float) / m)
+            return
+        for v in range(left, -1, -1):
+            fill(prefix + [v], left - v, slots - 1)
+
+    fill([], m, k)
+    return out
+
+
+def weighted(parts, folds, n, objective, step):
+    """Per fold the arms' weights maximising the objective on the validation nights (ties: the weights nearest to
+    equal), applied to every night of the fold: (test scores, weights, combined nights)."""
+    combined, chosen = [], []
+    for i, fold in enumerate(folds):
+        true = np.concatenate([parts[0][i][s][0] for s in fold["val"]])
+        probs = [np.concatenate([part[i][s][1] for s in fold["val"]]) for part in parts]
+        best = None
+        for w in simplex(len(parts), step):
+            value = rf.scores(true, np.argmax(sum(wj * p for wj, p in zip(w, probs)), axis=1), n).get(objective, -1.0)
+            spread = float(np.abs(w - 1 / len(parts)).sum())
+            if best is None or value > best[0] + 1e-9 or (abs(value - best[0]) <= 1e-9 and spread < best[1]):
+                best = (value, spread, w)
+        w = best[2]
+        chosen.append([round(float(x), 3) for x in w])
+        combined.append({s: (t, sum(wj * part[i][s][1] for wj, part in zip(w, parts))) for s, (t, _) in parts[0][i].items()})
+    return argmax_rows(combined, folds, n), chosen, combined
+
+
+def evaluate_arm(arm, probs, folds, n, objective, hmm=None):
     rows = {}
     singles, singles_bias, bias_sets = [], [], {}
     for seed, nights in probs.items():
@@ -175,11 +293,17 @@ def evaluate_arm(arm, probs, folds, n, objective):
     rows["ensemble + bias"], bias_sets["ensemble"] = biased(ensemble, folds, n, objective)
     order = [f"seed {s}" for s in seeds] + ["seed mean", "ensemble"] + [f"seed {s} + bias" for s in seeds] \
         + ["seed mean + bias", "ensemble + bias"]
-    return dict(arm=arm, seeds=seeds, objective=objective, rows={k: rows[k] for k in order}, biases=bias_sets)
+    out = dict(arm=arm, seeds=seeds, objective=objective, biases=bias_sets)
+    if hmm is not None:
+        rows["ensemble + hmm"], out["hmm"], _ = hmm_smoothed(ensemble, folds, hmm, n, objective)
+        order.append("ensemble + hmm")
+    out["rows"] = {k: rows[k] for k in order}
+    return out
 
 
-def evaluate_combination(arms, probs_by_arm, folds, n, objective):
-    """Each arm's seed ensemble, then the arms averaged with equal weight."""
+def evaluate_combination(arms, probs_by_arm, folds, n, objective, hmm=None, weight_step=None):
+    """Each arm's seed ensemble, then the arms averaged with equal weight (and, with weight_step, with weights
+    tuned on validation; with hmm, each of these smoothed)."""
     parts = [seed_ensemble(probs_by_arm[a]) for a in arms]
     combined = []
     for i in range(len(folds)):
@@ -192,8 +316,16 @@ def evaluate_combination(arms, probs_by_arm, folds, n, objective):
         combined.append(nights)
     rows = dict(ensemble=argmax_rows(combined, folds, n))
     rows["ensemble + bias"], bias = biased(combined, folds, n, objective)
-    return dict(arm="+".join(arms), arms=list(arms), seeds={a: sorted(probs_by_arm[a]) for a in arms},
-                objective=objective, rows=rows, biases=dict(ensemble=bias))
+    out = dict(arm="+".join(arms), arms=list(arms), seeds={a: sorted(probs_by_arm[a]) for a in arms},
+               objective=objective, rows=rows, biases=dict(ensemble=bias))
+    if hmm is not None:
+        rows["ensemble + hmm"], strengths, _ = hmm_smoothed(combined, folds, hmm, n, objective)
+        out["hmm"] = dict(ensemble=strengths)
+    if weight_step is not None:
+        rows["weighted"], out["weights"], tuned = weighted(parts, folds, n, objective, weight_step)
+        if hmm is not None:
+            rows["weighted + hmm"], out["hmm"]["weighted"], _ = hmm_smoothed(tuned, folds, hmm, n, objective)
+    return out
 
 
 def mean_scores(rows, n):
@@ -240,19 +372,30 @@ def main(argv=None):
         probs_by_arm[arm] = collect_probs(arm, args, folds, modules, params, device)
     rf.use_inputs(None)
     n = len(names)
-    results = [evaluate_arm(arm, probs_by_arm[arm], folds, n, args.objective) for arm in args.arms if probs_by_arm[arm]]
+    hmm = None
+    if args.hmm:
+        remap = lambda codes: data_setup.SSDataset.remap_labels(object.__new__(data_setup.SSDataset), codes, rf.TASK)
+        hmm = transition_stats(args.sets, folds, n, remap)
+    results = [evaluate_arm(arm, probs_by_arm[arm], folds, n, args.objective, hmm=hmm)
+               for arm in args.arms if probs_by_arm[arm]]
     for combination in args.combinations:
         lacking = [a for a in combination if not probs_by_arm[a]]
         if lacking:
             print(f"{'+'.join(combination)}: skipped, no finished seed of {lacking}")
             continue
-        results.append(evaluate_combination(combination, probs_by_arm, folds, n, args.objective))
+        results.append(evaluate_combination(combination, probs_by_arm, folds, n, args.objective, hmm=hmm,
+                                            weight_step=args.weight_step if args.tune_weights else None))
     out_dir = (args.output_dir or args.results).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"ensemble_{'_'.join(args.arms + args.combine)}.json"
     path.write_text(json.dumps(dict(classes=names, objective=args.objective, results=results), indent=1),
                     encoding="utf-8")
     print(table(results, names))
+    for res in results:
+        if "hmm" in res:
+            print(f"{res['arm']}: HMM strength per fold {res['hmm']}")
+        if "weights" in res:
+            print(f"{res['arm']}: weights per fold ({', '.join(res['arms'])}) {res['weights']}")
     print(f"written: {path}")
     return results
 

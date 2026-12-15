@@ -462,7 +462,10 @@ def test_run_folds_with_acc_inputs(experiment):
         results = ensemble_eval.main(["--model", "mambasleepnet", "--folds", str(folder / "folds.json"),
                                       "--sets", str(folder / "sets"), "--results", str(run),
                                       "--arms", "real_acc", "real_acconly", "--seeds", "0", "--device", "cpu",
-                                      "--combine", "real_acc+real_acconly", "real_acc+real_acc"])
+                                      "--combine", "real_acc+real_acconly", "real_acc+real_acc",
+                                      "--hmm", "--tune-weights", "--weight-step", "0.25"])
+    assert "ensemble + hmm" in results[0]["rows"] and {"weighted", "weighted + hmm"} <= set(results[2]["rows"])
+    assert len(results[2]["weights"]) == len(json.loads((folder / "folds.json").read_text())["folds"])
     for r, single in zip(results, (both, only)):
         assert r["rows"]["seed 0"]["confusion"] == single["pooled"]["confusion"]
     assert [r["arm"] for r in results[2:]] == ["real_acc+real_acconly", "real_acc+real_acc"]
