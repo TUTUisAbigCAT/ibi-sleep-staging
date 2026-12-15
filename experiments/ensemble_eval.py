@@ -385,19 +385,33 @@ def main(argv=None):
             continue
         results.append(evaluate_combination(combination, probs_by_arm, folds, n, args.objective, hmm=hmm,
                                             weight_step=args.weight_step if args.tune_weights else None))
-    out_dir = (args.output_dir or args.results).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"ensemble_{'_'.join(args.arms + args.combine)}.json"
-    path.write_text(json.dumps(dict(classes=names, objective=args.objective, results=results), indent=1),
-                    encoding="utf-8")
-    print(table(results, names))
+    print(table(results, names), flush=True)                       # printed before anything can fail to write
     for res in results:
         if "hmm" in res:
             print(f"{res['arm']}: HMM strength per fold {res['hmm']}")
         if "weights" in res:
             print(f"{res['arm']}: weights per fold ({', '.join(res['arms'])}) {res['weights']}")
+    out_dir = (args.output_dir or args.results).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / output_name(args.arms, args.combine, args.hmm, args.tune_weights)
+    path.write_text(json.dumps(dict(classes=names, objective=args.objective, arms=args.arms, combine=args.combine,
+                                    hmm=args.hmm, tune_weights=args.tune_weights, results=results), indent=1),
+                    encoding="utf-8")
     print(f"written: {path}")
     return results
+
+
+def output_name(arms, combine, hmm=False, tune_weights=False):
+    """ensemble_<arms and combinations>[_hmm][_tuned].json, or, past 200 characters (file systems allow 255), the
+    counts and a hash of that name; the file lists the arms and combinations either way."""
+    tags = ("_hmm" if hmm else "") + ("_tuned" if tune_weights else "")
+    name = f"ensemble_{'_'.join(arms + combine)}{tags}"
+    if len(name) > 200:
+        import hashlib
+
+        name = (f"ensemble_{len(arms)}arms_{len(combine)}combos{tags}_"
+                f"{hashlib.sha1(name.encode()).hexdigest()[:10]}")
+    return name + ".json"
 
 
 if __name__ == "__main__":

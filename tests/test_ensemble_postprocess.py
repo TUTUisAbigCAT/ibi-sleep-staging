@@ -105,3 +105,13 @@ def test_combination_rows_and_transition_stats(tmp_path):
     (transitions, shares), = ee.transition_stats(tmp_path, folds_t, 4, lambda c: np.array([MAP.get(int(x), -1) for x in c]))
     assert np.allclose(transitions.sum(1), 1) and (np.diag(transitions) > 0.85).all()
     assert abs(shares[1] - 101 / 244) < 1e-9                         # 2 x 50 Light + 1, of 2 x 120 + 4
+
+
+def test_output_name_stays_short():
+    short = ee.output_name(["real"], ["real_acc+real"])
+    assert short == "ensemble_real_real_acc+real.json"
+    assert ee.output_name(["real"], [], hmm=True, tune_weights=True) == "ensemble_real_hmm_tuned.json"
+    arms = [f"aug_gen_all_variant_number_{k}" for k in range(8)]
+    long = ee.output_name(arms, [f"real_acc+{a}" for a in arms], hmm=True)
+    assert len(long) < 80 and long.startswith("ensemble_8arms_8combos_hmm_") and long.endswith(".json")
+    assert long == ee.output_name(arms, [f"real_acc+{a}" for a in arms], hmm=True)     # the same run, the same file
