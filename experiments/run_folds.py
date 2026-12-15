@@ -36,6 +36,15 @@ arm angle, see modeling/acc_inputs.py) or --inputs acc (the ACC channels alone),
 dataset-generation-ppg50/scripts/extract_acc.py files. Every night (generated copies too) gets the ACC of its
 participant at its own epoch_index. The arm's result name gets _acc or _acconly, next to the IBI-only runs.
 
+Shorter inputs: --chunk-epochs L cuts every night (training, validation and test) into chunks of L consecutive
+30-s epochs, the last one shorter, so the model sees at most L epochs of context: 1 = one 30-s window alone,
+120 = 1 h, 480 = 4 h (whole nights: leave it out). Training chunks without any scored epoch are dropped; a test
+night is predicted chunk by chunk and put back together in order, so every metric is over the same epochs as with
+whole nights. With no --batch-size a batch holds BATCH_SIZE x 750 / L chunks (DREAMT nights average about 750
+epochs), so every optimizer step sees about as many 30-s windows as with whole nights. Nights are read once and
+kept in memory (no loader workers). The arm's result name gets _chunk<L>. ensemble_eval.py, confusion_by_ahi.py
+and filter_by_confidence.py read L from results.json and predict the same way.
+
 Two ways to use the generated nights of an augmentation arm differently (the result folder gets the arm's name
 plus a tag, so these runs sit next to the plain ones and are compared with "real" in the same summary):
   --generated-weight W   every <SID>__copy* night counts W in the training loss (real nights 1): the mean over
@@ -92,6 +101,8 @@ def parse_args(argv=None):
     parser.add_argument("--inputs", choices=["ibi", "ibi+acc", "acc"], default="ibi",
                         help="model input channels (default ibi); ibi+acc and acc need --acc, MambaSleepNet only")
     parser.add_argument("--acc", type=Path, default=None, help="folder of extract_acc.py files (<SID>.npz)")
+    parser.add_argument("--chunk-epochs", type=int, default=None,
+                        help="cut every night into chunks of this many 30-s epochs (1 = 30 s, 120 = 1 h, 480 = 4 h)")
     parser.add_argument("--model-params", default=None, help="JSON overriding model constructor fields (tests)")
     parser.add_argument("--device", default=None)
     parser.add_argument("--check", action="store_true")
@@ -127,19 +138,26 @@ def arm_tag(args):
     """What --generated-weight, --finetune-real and --inputs add to an arm's result name."""
     tag = f"_gw{args.generated_weight:g}" if args.generated_weight is not None else ""
     tag += "_ft" if args.finetune_real else ""
-    return tag + INPUT_TAGS[getattr(args, "inputs", "ibi")]
+    tag += INPUT_TAGS[getattr(args, "inputs", "ibi")]
+    chunk = getattr(args, "chunk_epochs", None)
+    return tag + (f"_chunk{chunk}" if chunk else "")
 
 
 INPUT_TAGS = {"ibi": "", "ibi+acc": "_acc", "acc": "_acconly"}
-INPUTS = dict(inputs="ibi", acc_dir=None)       # what loader() feeds the model; set by main() or from results.json
+# what loader() feeds the model; set by main() or from results.json (chunk_epochs None: whole nights)
+INPUTS = dict(inputs="ibi", acc_dir=None, chunk_epochs=None)
+NIGHT_EPOCHS = 750                              # a DREAMT night's mean length in epochs (for the chunk batch size)
 
 
 def use_inputs(spec):
-    """Set the input channels of every later loader() from a results.json settings["inputs"] (None: IBI only)."""
+    """Set the input channels and chunk length of every later loader() from a results.json settings["inputs"]
+    (None: IBI only, whole nights)."""
     spec = spec or {}
-    INPUTS.update(inputs=spec.get("inputs", "ibi"), acc_dir=spec.get("acc_dir"))
+    INPUTS.update(inputs=spec.get("inputs", "ibi"), acc_dir=spec.get("acc_dir"), chunk_epochs=spec.get("chunk_epochs"))
     if INPUTS["inputs"] != "ibi" and not INPUTS["acc_dir"]:
         raise SystemExit(f"inputs {INPUTS['inputs']} need an ACC folder")
+    if INPUTS["chunk_epochs"] is not None and int(INPUTS["chunk_epochs"]) < 1:
+        raise SystemExit(f"chunk_epochs must be 1 or more, got {INPUTS['chunk_epochs']}")
     return dict(INPUTS)
 
 
@@ -211,12 +229,55 @@ class NightWeights:
         return x, y, lengths, ahis, torch.tensor([item[4] for item in batch], dtype=torch.float32)
 
 
+_NIGHTS = {}           # (night file, inputs, ACC folder) -> (x, y, epochs, ahi): read once per process when chunking
+
+
+class NightChunks:
+    """The nights of an SSDataset cut into chunks of `epochs` consecutive 30-s epochs, in night order (the last
+    chunk of a night shorter). Items are (x, y, length, ahi), plus the night's loss weight when `weights` are given.
+    labelled_only drops chunks without any scored epoch (training)."""
+
+    def __init__(self, nights, epochs, weights=None, labelled_only=False):
+        if int(epochs) < 1:
+            raise ValueError("chunks need at least one epoch")
+        self.epochs, self.weights = int(epochs), None if weights is None else list(weights)
+        self.items, self.index = [], []
+        for i, path in enumerate(nights.files):
+            key = (str(Path(path).resolve()), nights.inputs, nights.acc_dir)
+            if key not in _NIGHTS:
+                _NIGHTS[key] = nights[i][:4]
+            x, y, n, ahi = _NIGHTS[key]
+            self.items.append((x, y, int(n), ahi))
+            for start in range(0, int(n), self.epochs):
+                if labelled_only and not bool((y[start:start + self.epochs] >= 0).any()):
+                    continue
+                self.index.append((i, start))
+
+    def __len__(self):
+        return len(self.index)
+
+    def __getitem__(self, k):
+        i, start = self.index[k]
+        x, y, n, ahi = self.items[i]
+        stop = min(start + self.epochs, n)
+        item = (x[start:stop], y[start:stop], stop - start, ahi)
+        return item if self.weights is None else (*item, self.weights[i])
+
+
 def loader(data_setup, folder, sids, batch_size, shuffle, workers, generated_weight=None):
     from torch.utils.data import DataLoader
 
     dataset = data_setup.SSDataset(dir=Path(folder), dataset=DATASET, file_list=[f"{s}.npz" for s in sids], task=TASK,
                                    inputs=INPUTS["inputs"], acc_dir=INPUTS["acc_dir"])
     collate = data_setup.SSDataset.collate_fn
+    if INPUTS["chunk_epochs"]:
+        weights = None if generated_weight is None else [generated_weight if "__copy" in s else 1.0 for s in sids]
+        dataset = NightChunks(dataset, INPUTS["chunk_epochs"], weights, labelled_only=shuffle)
+        if weights is not None:
+            collate = NightWeights.collate
+        if not shuffle and len(sids) == 1:              # one night (testing): all its chunks in one batch, in order
+            batch_size = max(batch_size, len(dataset))
+        return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=0, collate_fn=collate)
     if generated_weight is not None:
         dataset = NightWeights(dataset, [generated_weight if "__copy" in s else 1.0 for s in sids])
         collate = NightWeights.collate
@@ -251,6 +312,8 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
     output.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     batch = args.batch_size or model_params.get("BATCH_SIZE", 16)
+    if INPUTS["chunk_epochs"] and not args.batch_size:     # about as many 30-s windows per step as whole nights
+        batch = max(1, round(batch * NIGHT_EPOCHS / INPUTS["chunk_epochs"]))
     set_seed(seed)
     folders = [args.sets / arm / f"fold{f['fold']}" for f in folds]
     loaders = [(loader(data_setup, d, training_ids(d, f), batch, True, args.num_workers, args.generated_weight),
@@ -413,6 +476,8 @@ def main(argv=None):
         raise SystemExit("--generated-weight must be 0 or more")
     if args.finetune_lr_scale <= 0:
         raise SystemExit("--finetune-lr-scale must be positive")
+    if args.chunk_epochs is not None and args.chunk_epochs < 1:
+        raise SystemExit("--chunk-epochs must be 1 or more")
     modules = import_modeling()
     config, data_setup, _ = modules
     names = class_names(data_setup)
@@ -430,11 +495,14 @@ def main(argv=None):
             raise SystemExit(f"--inputs {args.inputs}: only mambasleepnet takes several input channels")
         if args.acc is None or not args.acc.expanduser().is_dir():
             raise SystemExit(f"--inputs {args.inputs} needs --acc, the folder of extract_acc.py files")
-    use_inputs(dict(inputs=args.inputs, acc_dir=None if args.acc is None else str(args.acc.expanduser().resolve())))
+    use_inputs(dict(inputs=args.inputs, acc_dir=None if args.acc is None else str(args.acc.expanduser().resolve()),
+                    chunk_epochs=args.chunk_epochs))
     if args.model == "mambasleepnet":
         model_params["num_features"] = len(CHANNELS[args.inputs])
     if args.check:
         batch = args.batch_size or model_params.get("BATCH_SIZE", 16)
+        if args.chunk_epochs and not args.batch_size:
+            batch = max(1, round(batch * NIGHT_EPOCHS / args.chunk_epochs))
         for f in folds:
             folder = args.sets / arms[0] / f"fold{f['fold']}"
             for part in ("train", "val", "test"):
