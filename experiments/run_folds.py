@@ -41,7 +41,9 @@ Shorter inputs: --chunk-epochs L cuts every night (training, validation and test
 120 = 1 h, 480 = 4 h (whole nights: leave it out). Training chunks without any scored epoch are dropped; a test
 night is predicted chunk by chunk and put back together in order, so every metric is over the same epochs as with
 whole nights. With no --batch-size a batch holds BATCH_SIZE x 750 / L chunks (DREAMT nights average about 750
-epochs), so every optimizer step sees about as many 30-s windows as with whole nights. Nights are read once and
+epochs), so every optimizer step sees about as many 30-s windows as with whole nights, but at most 4096 chunks: the
+Mamba scan keeps a state per sequence, so 24,000 one-epoch sequences need about 6 GB per layer and direction (out of
+memory, and the engine then skips the batch and goes on). Nights are read once and
 kept in memory (no loader workers). The arm's result name gets _chunk<L>. ensemble_eval.py, confusion_by_ahi.py
 and filter_by_confidence.py read L from results.json and predict the same way.
 
@@ -147,6 +149,12 @@ INPUT_TAGS = {"ibi": "", "ibi+acc": "_acc", "acc": "_acconly"}
 # what loader() feeds the model; set by main() or from results.json (chunk_epochs None: whole nights)
 INPUTS = dict(inputs="ibi", acc_dir=None, chunk_epochs=None)
 NIGHT_EPOCHS = 750                              # a DREAMT night's mean length in epochs (for the chunk batch size)
+MAX_CHUNK_BATCH = 4096                          # the Mamba scan's memory grows with the number of sequences
+
+
+def chunk_batch(batch, chunk_epochs):
+    """Default chunks per batch: about as many 30-s windows as `batch` whole nights, at most MAX_CHUNK_BATCH."""
+    return max(1, min(MAX_CHUNK_BATCH, round(batch * NIGHT_EPOCHS / chunk_epochs)))
 
 
 def use_inputs(spec):
@@ -313,7 +321,7 @@ def run_one(arm, seed, folds, args, modules, names, model_params):
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     batch = args.batch_size or model_params.get("BATCH_SIZE", 16)
     if INPUTS["chunk_epochs"] and not args.batch_size:     # about as many 30-s windows per step as whole nights
-        batch = max(1, round(batch * NIGHT_EPOCHS / INPUTS["chunk_epochs"]))
+        batch = chunk_batch(batch, INPUTS["chunk_epochs"])
     set_seed(seed)
     folders = [args.sets / arm / f"fold{f['fold']}" for f in folds]
     loaders = [(loader(data_setup, d, training_ids(d, f), batch, True, args.num_workers, args.generated_weight),
@@ -502,7 +510,7 @@ def main(argv=None):
     if args.check:
         batch = args.batch_size or model_params.get("BATCH_SIZE", 16)
         if args.chunk_epochs and not args.batch_size:
-            batch = max(1, round(batch * NIGHT_EPOCHS / args.chunk_epochs))
+            batch = chunk_batch(batch, args.chunk_epochs)
         for f in folds:
             folder = args.sets / arms[0] / f"fold{f['fold']}"
             for part in ("train", "val", "test"):

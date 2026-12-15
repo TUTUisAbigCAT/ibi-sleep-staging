@@ -106,7 +106,9 @@ def test_run_folds_with_chunks(experiment):  # noqa: F811
     chunked = json.loads((run / "real_chunk3" / "seed0" / "results.json").read_text())
     assert chunked["pooled"]["epochs"] == whole["pooled"]["epochs"] == sum(20 + k for k in range(12))
     assert chunked["settings"]["inputs"]["chunk_epochs"] == 3 and whole["settings"]["inputs"]["chunk_epochs"] is None
-    assert chunked["settings"]["batch_size"] == round(32 * 750 / 3)       # as many windows per step as whole nights
+    assert chunked["settings"]["batch_size"] == 4096                     # 32 x 750 / 3 = 8000, capped
+    assert run_folds.chunk_batch(32, 120) == 200 and run_folds.chunk_batch(32, 480) == 50
+    assert run_folds.chunk_batch(32, 1) == 4096
     assert "diff_vs_real_mean" in summary["real_chunk3"]["kappa"]
     with contextlib.redirect_stdout(io.StringIO()):
         results = ensemble_eval.main(["--model", "mambasleepnet", "--folds", str(folder / "folds.json"),
