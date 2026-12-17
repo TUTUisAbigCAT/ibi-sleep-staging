@@ -84,3 +84,19 @@ def test_equal_consecutive_beats_are_counted_one_by_one():
     mean, sdnn, rmssd = condition_r2.beat_features(w, 10)
     assert abs(mean - (20 * 800 + 1000) / 21) < 1e-6
     assert abs(rmssd - np.sqrt(200.0 ** 2 / 20)) < 1e-6          # 19 zero steps and one of 200 ms
+
+
+def test_proposed_sets(tmp_path):
+    import condition_r2
+
+    make_data(tmp_path)
+    with contextlib.redirect_stdout(io.StringIO()):
+        out = condition_r2.main(["--real", str(tmp_path), "--meta", str(tmp_path / "info.csv"), "--repeats", "1",
+                                 "--models", "ridge", "--sets", "proposed"])
+    r2 = {name: {t: v["mean"] for t, v in d.items()} for name, d in out["r2"]["ridge"].items()}
+    assert set(r2) == {"stage", "current", "current + baseline", "stage + baseline", "stage + sex + baseline",
+                       "stage + baseline + time", "stage + sex + baseline + time",
+                       "stage + sex + baseline(sleep) + time"}
+    assert r2["stage + baseline"]["mean_ibi_raw"] > 0.8                                    # baseline ~ person level
+    assert r2["stage + baseline + time"]["mean_ibi_within"] > r2["stage + baseline"]["mean_ibi_within"] + 0.2
+    assert r2["stage + sex + baseline(sleep) + time"]["mean_ibi_raw"] > 0.8

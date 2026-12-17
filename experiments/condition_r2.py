@@ -1,7 +1,7 @@
 r"""How much do generator conditions explain real IBI windows? (real data only, no generator, CPU)
 
   python experiments/condition_r2.py --real REAL_NIGHTS --meta participant_info.csv \
-      [--repeats 3] [--models ridge hgb] [--output-dir DIR]
+      [--sets all|proposed] [--repeats 3] [--models ridge hgb] [--output-dir DIR]
 
 For every scored 30-s epoch of every real night (stage W / Light / Deep / REM, at least --min-valid of its samples
 valid and --min-beats whole beats) it computes three window features from the 25 Hz IBI step signal:
@@ -19,6 +19,11 @@ It then predicts each target from sets of conditions, with cross-validation by p
                                 metabolic history (arrhythmia, CAD or diabetes), mean SaO2, personal baseline
                                 (the night's median window mean IBI and median log SDNN)
   current + all candidates
+--sets proposed runs instead the candidate replacements of the demographics (no AHI, BMI or age), next to stage,
+current and current + baseline for reference:
+  stage + baseline, stage + sex + baseline, stage + baseline + time, stage + sex + baseline + time,
+  stage + sex + baseline(sleep) + time   (baseline from the sleep epochs only, without W)
+(--sets all runs both lists.)
 Models: ridge (linear, standardised) and hgb (gradient-boosted trees: nonlinear, interactions). Every number is
 the mean over repeats, with the SD over repeats. Participants are the unit of the split, so a condition only
 scores if it generalises to people not seen in training. Only aggregate numbers are printed.
@@ -43,7 +48,12 @@ CANDIDATES = ("time", "arousal", "cardiac", "SaO2", "baseline")
 TARGETS = ("mean_ibi_raw", "log_sdnn_raw", "log_rmssd_raw", "mean_ibi_within", "log_sdnn_within", "log_rmssd_within")
 COLUMNS = dict(stage=("stage_W", "stage_Light", "stage_Deep", "stage_REM"), AHI=("AHI",), BMI=("BMI",),
                age=("age",), sex=("sex_F",), time=("hours_since_onset",), arousal=("arousal_index",),
-               cardiac=("cardiac",), SaO2=("SaO2",), baseline=("night_mean_ibi", "night_log_sdnn"))
+               cardiac=("cardiac",), SaO2=("SaO2",), baseline=("night_mean_ibi", "night_log_sdnn"),
+               baseline_sleep=("night_mean_ibi_sleep", "night_log_sdnn_sleep"))
+PROPOSED = {"stage + baseline": ("stage", "baseline"), "stage + sex + baseline": ("stage", "sex", "baseline"),
+            "stage + baseline + time": ("stage", "baseline", "time"),
+            "stage + sex + baseline + time": ("stage", "sex", "baseline", "time"),
+            "stage + sex + baseline(sleep) + time": ("stage", "sex", "baseline_sleep", "time")}
 
 
 def parse_args(argv=None):
@@ -52,6 +62,7 @@ def parse_args(argv=None):
     parser.add_argument("--meta", type=Path, required=True, help="DREAMT participant_info.csv")
     parser.add_argument("--min-valid", type=float, default=0.5, help="share of valid samples an epoch needs")
     parser.add_argument("--min-beats", type=int, default=10)
+    parser.add_argument("--sets", choices=("all", "proposed"), default="all")
     parser.add_argument("--repeats", type=int, default=3, help="random participant splits")
     parser.add_argument("--models", nargs="+", choices=("ridge", "hgb"), default=["ridge", "hgb"])
     parser.add_argument("--seed", type=int, default=0)
@@ -149,6 +160,9 @@ def table(real, meta, min_valid, min_beats):
         night_mean = float(np.median([r["mean_ibi"] for r in rows]))
         night_sdnn = float(np.median([r["log_sdnn"] for r in rows]))
         night_rmssd = float(np.median([r["log_rmssd"] for r in rows]))
+        asleep = [r for r in rows if r["stage"] in (1, 2, 3)] or rows
+        sleep_mean = float(np.median([r["mean_ibi"] for r in asleep]))
+        sleep_sdnn = float(np.median([r["log_sdnn"] for r in asleep]))
         m = meta[path.stem]
         for r in rows:
             values = dict(stage_W=float(r["stage"] == 0), stage_Light=float(r["stage"] == 1),
@@ -156,6 +170,7 @@ def table(real, meta, min_valid, min_beats):
                           AHI=m["AHI"], BMI=m["BMI"], age=m["age"], sex_F=m["sex_F"],
                           hours_since_onset=r["hours_since_onset"], arousal_index=m["arousal_index"],
                           cardiac=m["cardiac"], SaO2=m["SaO2"], night_mean_ibi=night_mean, night_log_sdnn=night_sdnn,
+                          night_mean_ibi_sleep=sleep_mean, night_log_sdnn_sleep=sleep_sdnn,
                           mean_ibi_raw=r["mean_ibi"], log_sdnn_raw=r["log_sdnn"], log_rmssd_raw=r["log_rmssd"],
                           mean_ibi_within=r["mean_ibi"] - night_mean, log_sdnn_within=r["log_sdnn"] - night_sdnn,
                           log_rmssd_within=r["log_rmssd"] - night_rmssd)
@@ -165,13 +180,17 @@ def table(real, meta, min_valid, min_beats):
     return {k: np.asarray(v, dtype=np.float64) for k, v in cols.items()}, np.asarray(groups)
 
 
-def feature_sets():
+def feature_sets(which="all"):
     sets = {"stage": ("stage",), "current": CURRENT}
-    for x in CURRENT:
-        sets[f"current - {x}"] = tuple(c for c in CURRENT if c != x)
-    for y in CANDIDATES:
-        sets[f"current + {y}"] = CURRENT + (y,)
-    sets["current + all candidates"] = CURRENT + CANDIDATES
+    if which == "all":
+        for x in CURRENT:
+            sets[f"current - {x}"] = tuple(c for c in CURRENT if c != x)
+        for y in CANDIDATES:
+            sets[f"current + {y}"] = CURRENT + (y,)
+        sets["current + all candidates"] = CURRENT + CANDIDATES
+    else:
+        sets["current + baseline"] = CURRENT + ("baseline",)
+    sets.update(PROPOSED)
     return sets
 
 
@@ -211,7 +230,7 @@ def main(argv=None):
     people = len(np.unique(groups))
     print(f"{people} participants, {groups.size} epochs; cross-validation by participant, 5 folds x {args.repeats} "
           f"repeats; out-of-fold R^2 (mean ± SD over repeats)")
-    sets = feature_sets()
+    sets = feature_sets(args.sets)
     result = dict(participants=people, epochs=int(groups.size), repeats=args.repeats, r2={})
     for kind in args.models:
         result["r2"][kind] = {}
@@ -229,7 +248,7 @@ def main(argv=None):
         base = result["r2"][kind]["current"]
         print(f"-- {kind}: change against current (drop: importance of a current condition; add: gain of a candidate)")
         for name in sets:
-            if name.startswith("current ") :
+            if name != "current":
                 print(f"{name:28s} " + " ".join(
                     f"{result['r2'][kind][name][t]['mean'] - base[t]['mean']:>+17.3f}" for t in TARGETS))
     if args.output_dir is not None:
