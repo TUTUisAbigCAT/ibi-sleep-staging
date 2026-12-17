@@ -13,8 +13,12 @@ Prints
   paired         per arm against --baseline: median and mean difference, participants better / worse,
                  Wilcoxon signed-rank p (two-sided) and its Holm-adjusted value over the arms compared,
                  and percentile bootstrap 95% CIs of the mean and median difference (resampling participants)
-  subgroups      median kappa per arm by AHI group (from --folds) and age group (< --young / >=, from --meta);
-                 group sizes only, no participant's age is printed
+  subgroups      per grouping (AHI from --folds; age < --young / >=, sex and BMI < 25 / 25-30 / >= 30 from --meta):
+                 median kappa per arm and group, and whether kappa differs between the groups (Kruskal-Wallis
+                 for three or more groups, Mann-Whitney U for two); then, per arm against --baseline, the median
+                 gain per group and whether the gain differs between the groups (same tests). These p-values are
+                 not adjusted for multiplicity: read them as exploratory. Group sizes only, no participant's
+                 age, sex or BMI is printed
 With --output-dir it writes per_participant_kappa.csv (participant x arm), per_participant_summary.json and
 per_participant_kappa.png (box plot with every participant as a dot). A participant whose kappa is undefined
 (e.g. a single scored stage) is left out of that arm; paired tests use the participants both arms have.
@@ -31,6 +35,8 @@ import statistics
 import numpy as np
 
 AHI_GROUPS = ("Normal <5", "Mild 5-15", "Moderate 15-30", "Severe >=30")
+BMI_GROUPS = ("BMI <25", "BMI 25-30", "BMI >=30")
+GROUP_ORDER = AHI_GROUPS + BMI_GROUPS
 
 
 def parse_args(argv=None):
@@ -108,7 +114,7 @@ def ahi_group(a):
 
 
 def groups(args):
-    """{participant: {"AHI": group, "age": group}} from --folds and --meta (whatever is given)."""
+    """{participant: {"AHI": group, "age": group, "sex": group, "BMI": group}} from --folds and --meta."""
     out = {}
     if args.folds is not None:
         for sid, p in json.loads(args.folds.read_text(encoding="utf-8"))["participants"].items():
@@ -117,13 +123,40 @@ def groups(args):
     if args.meta is not None:
         with args.meta.open(newline="", encoding="utf-8-sig") as stream:
             for row in csv.DictReader(stream):
-                try:
-                    age = float(row["AGE"])
-                except (KeyError, TypeError, ValueError):
+                sid = (row.get("SID") or "").strip()
+                if not sid:
                     continue
-                out.setdefault(row["SID"].strip(), {})["age"] = (f"younger <{args.young:g}" if age < args.young
-                                                                 else f"older >={args.young:g}")
+                tag = out.setdefault(sid, {})
+                age = number(row.get("AGE"))
+                if age is not None:
+                    tag["age"] = f"younger <{args.young:g}" if age < args.young else f"older >={args.young:g}"
+                sex = (row.get("GENDER") or row.get("SEX") or "").strip().upper()[:1]
+                if sex in ("F", "M"):
+                    tag["sex"] = "female" if sex == "F" else "male"
+                bmi = number(row.get("BMI"))
+                if bmi is not None:
+                    tag["BMI"] = BMI_GROUPS[0] if bmi < 25 else BMI_GROUPS[1] if bmi < 30 else BMI_GROUPS[2]
     return out
+
+
+def number(text):
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(value) else value
+
+
+def between_groups(samples):
+    """p-value for a difference between the groups' values: Mann-Whitney U (2 groups) or Kruskal-Wallis (3+)."""
+    from scipy.stats import kruskal, mannwhitneyu
+
+    samples = [np.asarray(v, dtype=float) for v in samples if len(v) > 0]
+    if len(samples) < 2 or all(np.all(v == samples[0][0]) for v in samples):
+        return None
+    if len(samples) == 2:
+        return float(mannwhitneyu(samples[0], samples[1], alternative="two-sided").pvalue)
+    return float(kruskal(*samples).pvalue)
 
 
 def plot(per_arm, arms, path):
@@ -200,31 +233,43 @@ def main(argv=None):
                   f"{r['median_ci'][1]:+.3f}] {r['mean_diff']:+7.3f} [{r['mean_ci'][0]:+.3f}, {r['mean_ci'][1]:+.3f}]"
                   f" {r['better']:6d}/{r['worse']:<6d} {r['p']:9.2g} {r['p_holm']:9.2g}")
     tags = groups(args)
-    for key in ("AHI", "age"):
+    for key in ("AHI", "age", "sex", "BMI"):
         names = sorted({t[key] for t in tags.values() if key in t},
-                       key=lambda g: AHI_GROUPS.index(g) if g in AHI_GROUPS else g)
+                       key=lambda g: (GROUP_ORDER.index(g), g) if g in GROUP_ORDER else (len(GROUP_ORDER), g))
         if not names:
             continue
-        summary["subgroups"][key] = {}
-        print(f"\n== median kappa by {key} group (participants in the group)")
-        print(f"{'arm':24s} " + " ".join(f"{g:>18s}" for g in names))
+        summary["subgroups"][key] = dict(kappa={}, gain={})
+        print(f"\n== kappa by {key} group: median (participants); p = difference between the groups"
+              f" ({'Mann-Whitney U' if len(names) == 2 else 'Kruskal-Wallis'}, not adjusted)")
+        print(f"{'arm':24s} " + " ".join(f"{g:>18s}" for g in names) + f" {'p':>9s}")
         for arm in arms:
-            cells, stats = [], {}
-            for g in names:
-                v = [k for s, k in per_arm[arm].items() if tags.get(s, {}).get(key) == g]
-                stats[g] = dict(n=len(v), median=float(np.median(v)) if v else None)
-                cells.append(f"{np.median(v):.3f} (n={len(v)})" if v else "-")
-            summary["subgroups"][key][arm] = stats
-            print(f"{arm:24s} " + " ".join(f"{c:>18s}" for c in cells))
+            values = [[k for s, k in per_arm[arm].items() if tags.get(s, {}).get(key) == g] for g in names]
+            p = between_groups(values)
+            summary["subgroups"][key]["kappa"][arm] = dict(
+                p=p, groups={g: dict(n=len(v), median=float(np.median(v)) if v else None)
+                             for g, v in zip(names, values)})
+            print(f"{arm:24s} " + " ".join(f"{f'{np.median(v):.3f} (n={len(v)})':>18s}" if v else f"{'-':>18s}"
+                                         for v in values) + f" {'' if p is None else f'{p:9.2g}'}")
+        if compared:
+            print(f"-- gain over {args.baseline} by {key} group: median gain; p = does the gain differ between the groups")
+            for arm in compared:
+                gains = [[round(per_arm[arm][s] - per_arm[args.baseline][s], 9) for s in per_arm[arm]
+                          if s in per_arm[args.baseline] and tags.get(s, {}).get(key) == g] for g in names]
+                p = between_groups(gains)
+                summary["subgroups"][key]["gain"][arm] = dict(
+                    p=p, groups={g: dict(n=len(v), median=float(np.median(v)) if v else None)
+                                 for g, v in zip(names, gains)})
+                print(f"{arm:24s} " + " ".join(f"{f'{np.median(v):+.3f} (n={len(v)})':>18s}" if v else f"{'-':>18s}"
+                                             for v in gains) + f" {'' if p is None else f'{p:9.2g}'}")
     if args.output_dir is not None:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         subjects = sorted(set().union(*(per_arm[a] for a in arms)))
         with (args.output_dir / "per_participant_kappa.csv").open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
-            writer.writerow(["subject", "ahi_group", "age_group"] + arms)
+            writer.writerow(["subject", "ahi_group", "age_group", "sex", "bmi_group"] + arms)
             for s in subjects:
                 t = tags.get(s, {})
-                writer.writerow([s, t.get("AHI", ""), t.get("age", "")]
+                writer.writerow([s, t.get("AHI", ""), t.get("age", ""), t.get("sex", ""), t.get("BMI", "")]
                                 + ["" if s not in per_arm[a] else f"{per_arm[a][s]:.4f}" for a in arms])
         (args.output_dir / "per_participant_summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
         plot(per_arm, arms, args.output_dir / "per_participant_kappa.png")
