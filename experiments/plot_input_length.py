@@ -1,11 +1,12 @@
-r"""One figure: sleep-staging scores against input length (30 s, 1 h, 4 h, whole night).
+r"""One figure: sleep-staging scores against input length (30 s, 1 h, 2 h, 4 h, whole night).
 
   python experiments/plot_input_length.py --results RESULTS/mambasleepnet_cw-sqrt_sel-kappa \
-      [--arms real [aug_gen_all_shuffle ...]] [--chunks 1 120 480] [--cost COST.json] \
+      [--arms real [aug_gen_all_shuffle ...]] [--chunks 1 120 240 480] [--cost COST.json] \
       [--output input_length.png] [--csv input_length.csv] [--note TEXT]
 
 Reads every <arm>_chunk<L>/seed*/results.json (run_folds.py --chunk-epochs L) and <arm>/seed*/results.json (whole
-nights) under --results, and plots per input length the pooled test scores, mean +- SD over the seeds:
+nights) under --results, and plots per input length (L epochs of 30 s: 1 is 30 s, 120 is 1 h, 240 is 2 h) the
+pooled test scores, mean +- SD over the seeds:
   left   overall: kappa and macro F1
   right  F1 per stage: Wake, Light, Deep, REM
 One color per metric (the same in every panel); with several --arms (at most 3) each arm has its own line style
@@ -29,7 +30,6 @@ COLORS = {"kappa": "#257de0", "macro_f1": "#f47230", "f1_W": "#00b894", "f1_Ligh
           "f1_Deep": "#ee7fac", "f1_REM": "#008a17"}             # categorical slots 1-6, in order
 STYLES = (("-", "o"), ("--", "s"), (":", "^"))
 INK, INK_2, GRID, SURFACE = "#191919", "#666666", "#e6e6e6", "#ffffff"
-NAMES = {1: "30 s", 120: "1 h", 480: "4 h", None: "Whole night"}
 
 
 def parse_args(argv=None):
@@ -50,7 +50,17 @@ def parse_args(argv=None):
 
 
 def name(chunk):
-    return NAMES.get(chunk, f"{chunk} epochs")
+    """30 s, 45 min, 2 h, 1.5 h ... for a chunk of 30-s epochs; None is the whole night."""
+    if chunk is None:
+        return "Whole night"
+    seconds = 30 * chunk
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} h"
+    if seconds < 3600 and seconds % 60 == 0:
+        return f"{seconds // 60} min"
+    return f"{seconds / 3600:.1f} h"
 
 
 def value(result, metric):

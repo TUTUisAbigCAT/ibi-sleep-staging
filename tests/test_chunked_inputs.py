@@ -172,3 +172,5 @@ def test_plot_input_length(tmp_path):
     assert out["missing"] == ["real 4 h"]                               # 480 not run: left out and named
     assert (tmp_path / "fig.png").stat().st_size > 10_000
     assert len((tmp_path / "fig.csv").read_text().splitlines()) == 1 + 3 * 6
+    assert [plot_input_length.name(c) for c in (1, 60, 90, 120, 180, 240, 480, None)] == \
+        ["30 s", "30 min", "45 min", "1 h", "1.5 h", "2 h", "4 h", "Whole night"]
